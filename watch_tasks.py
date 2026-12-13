@@ -278,10 +278,16 @@ def save_seen_state(path: Path, seen_by_problem: dict[str, set[str]], mode: str)
     os.replace(tmp, path)
 
 
-def run_goldbach_cli(cli_args: list[str], site: str, timeout: int = 60) -> dict[str, Any]:
+def run_goldbach_cli(
+    cli_args: list[str],
+    site: str,
+    timeout: int = 60,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
     cmd = [sys.executable, str(CLI_SCRIPT), *cli_args]
     proc = subprocess.run(
         cmd,
+        cwd=str(cwd) if cwd is not None else None,
         env=build_cli_env(site),
         capture_output=True,
         text=True,
@@ -293,6 +299,147 @@ def run_goldbach_cli(cli_args: list[str], site: str, timeout: int = 60) -> dict[
         err = (proc.stderr or proc.stdout).strip()
         raise RuntimeError(f"CLI 执行失败 (exit={proc.returncode}): {err}")
     return json.loads(proc.stdout)
+
+
+def evaluate_gap_prefilter(
+    gap: dict[str, Any],
+    *,
+    allow_research: bool = False,
+    allow_target: bool = False,
+) -> tuple[bool, str]:
+    """根据 prepare 返回的 gap 元数据判断是否值得唤醒通知 / agy。"""
+    if gap.get("hard_flag"):
+        return False, "已标记超难题(hard_flag)"
+    if gap.get("challenge_only"):
+        return False, "开放挑战题(challenge_only)"
+
+    role = str(gap.get("role") or "").strip().lower()
+    if not allow_target and role == "target":
+        return False, "终极总目标(role=target)"
+
+    plain = gap.get("plain_statement")
+    if isinstance(plain, dict):
+        plain_zh = str(plain.get("zh") or "")
+        plain_en = str(plain.get("en") or "")
+    else:
+        plain_zh = str(plain or "")
+        plain_en = ""
+    plain_low = f"{plain_zh}\n{plain_en}".lower()
+
+    brief = gap.get("brief")
+    if isinstance(brief, dict):
+        brief_low = f"{brief.get('zh') or ''}\n{brief.get('en') or ''}".lower()
+    else:
+        brief_low = str(brief or "").lower()
+
+    if not allow_research:
+        if any(k in plain_low for k in ("猜想", "conjecture", "open problem", "未解决")):
+            return False, "题面含开放猜想"
+        is_research_tagged = any(
+            k in plain_low
+            for k in (
+                "【难度：研究级】",
+                "【难度：研究】",
+                "difficulty: research-level",
+                "difficulty: research]",
+                "研究级",
+            )
+        )
+        is_conditional_reduction = any(
+            k in plain_low for k in ("条件归约", "conditional reduction")
+        )
+        if is_research_tagged and not is_conditional_reduction:
+            return False, "标注为研究级前沿难题"
+        if any(k in brief_low for k in ("bombieri–lang", "bombieri-lang")):
+            return False, "依赖未形式化前沿猜想(Bombieri-Lang)"
+
+    return True, "通过预筛"
+
+
+def prefilter_candidate(
+    problem: str,
+    task_id: str,
+    site: str,
+    *,
+    allow_research: bool = False,
+    allow_target: bool = False,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """对单道新题调用 prepare 并执行规则预筛。"""
+    try:
+        data = run_goldbach_cli(
+            ["prepare", task_id, "--problem", problem],
+            site=site,
+            timeout=30,
+            cwd=WORK_DIR,
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if "task_closed" in msg or "(409)" in msg:
+            return False, "已关闭(409 task_closed)", None
+        return False, f"prepare异常({msg[:100]})", None
+
+    gap = data.get("gap") if isinstance(data.get("gap"), dict) else data
+    if not isinstance(gap, dict):
+        return False, "prepare返回格式异常", None
+    ok, reason = evaluate_gap_prefilter(
+        gap,
+        allow_research=allow_research,
+        allow_target=allow_target,
+    )
+    return ok, reason, gap
+
+
+def prefilter_candidates_batch(
+    problem: str,
+    candidates: list[dict[str, Any]],
+    args: argparse.Namespace,
+    max_checks: int = 20,
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    """并发对新发现的候选列表运行 prepare 预筛，返回 (通过列表, 被跳过列表[(id, reason)])。"""
+    if args.no_prefilter or not candidates:
+        return candidates, []
+
+    to_check = candidates[:max_checks]
+    passed_map: dict[str, dict[str, Any]] = {}
+    skipped: list[tuple[str, str]] = []
+    max_workers = max(1, min(args.workers, len(to_check)))
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        fut_map = {
+            pool.submit(
+                prefilter_candidate,
+                problem,
+                c["id"],
+                args.site,
+                allow_research=args.allow_research,
+                allow_target=args.allow_target,
+            ): c
+            for c in to_check
+        }
+        for fut in as_completed(fut_map):
+            c = fut_map[fut]
+            tid = c["id"]
+            try:
+                ok, reason, gap = fut.result()
+            except Exception as exc:
+                skipped.append((tid, f"预筛异常({exc})"))
+                continue
+            if not ok:
+                skipped.append((tid, reason))
+                continue
+            enriched = dict(c)
+            if gap:
+                if enriched.get("points") is None:
+                    enriched["points"] = gap.get("points_base")
+                plain = gap.get("plain_statement")
+                if isinstance(plain, dict):
+                    enriched["plain_zh"] = str(plain.get("zh") or "")
+                enriched["role"] = gap.get("role")
+            passed_map[tid] = enriched
+
+    passed = [passed_map[c["id"]] for c in to_check if c["id"] in passed_map]
+    skipped.sort(key=lambda x: x[0])
+    return passed, skipped
 
 
 def is_candidate_id(task_id: str, include_conjectures: bool = False) -> bool:
@@ -465,6 +612,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=6, help="并发拉取研究台的线程数，默认 6")
     parser.add_argument("--site", default=DEFAULT_SITE, help=f"研究台 URL，默认 {DEFAULT_SITE}")
     parser.add_argument("--include-conjectures", action="store_true", help="不过滤 ID 中含 conjecture/open/frontier 的题目")
+    parser.add_argument("--no-prefilter", action="store_true", help="禁用新增题的 prepare 自动预筛（恢复全量通知）")
+    parser.add_argument("--allow-research", action="store_true", help="预筛时放行标注为研究级/前沿难题的题目")
+    parser.add_argument("--allow-target", action="store_true", help="预筛时放行 role=target 的终极总目标")
     parser.add_argument("--notify-only", action="store_true", help="即使检测到 agy 也仅复制剪贴板并弹窗提醒")
     parser.add_argument("--no-popup", action="store_true", help="禁用 Windows 弹窗（仅提示音+日志+剪贴板）")
     parser.add_argument("--once", action="store_true", help="仅执行一轮检测后退出（用于初始化基线或测试）")
@@ -530,6 +680,7 @@ def main() -> int:
             state_dirty = False
             initialized: list[str] = []
             triggered_count = 0
+            prefilter_skipped_total = 0
             new_non_candidate_total = 0
 
             for prob in problems:
@@ -549,28 +700,35 @@ def main() -> int:
                     seen.update(new_all)
                     state_dirty = True
                 if new_candidates:
-                    triggered_count += len(new_candidates)
-                    new_ids = [c["id"] for c in new_candidates]
-                    beep_alert()
-                    log(f"[{prob}] 发现 {len(new_ids)} 道新候选引理：{', '.join(new_ids[:8])}")
-                    for c in new_candidates[:8]:
-                        log(
-                            f"  - [{prob}] {c['id']} (pts={c.get('points')}, chars={c.get('statement_chars')}, "
-                            f"rep={c.get('reported_users')}, pend={c.get('pending_verifications')})"
-                        )
-                    prompt = build_attack_prompt(new_ids, prob, args.site)
-                    if agy_bin and not args.notify_only:
-                        launch_agy_worker(agy_bin, prob, new_ids, prompt, guard, args.site)
-                    else:
-                        copied = copy_to_clipboard_windows(prompt)
-                        log(f"[{prob}] 已自动复制抢题指令到剪贴板: {'成功' if copied else '失败'}")
-                        if not args.no_popup:
-                            popup_alert_async(
-                                f"{prob} 发现 {len(new_ids)} 道新题",
-                                f"研究台 [{prob}] 新候选引理：\n"
-                                + "\n".join(f"• {tid}" for tid in new_ids[:6])
-                                + "\n\n抢题指令已自动复制到剪贴板，可直接粘贴给 Agent 开干！",
+                    passed, skipped = prefilter_candidates_batch(prob, new_candidates, args)
+                    for stid, sreason in skipped:
+                        prefilter_skipped_total += 1
+                        log(f"[预筛跳过] [{prob}] {stid} | 原因: {sreason}")
+                    if passed:
+                        triggered_count += len(passed)
+                        new_ids = [c["id"] for c in passed]
+                        beep_alert()
+                        log(f"[{prob}] 预筛通过 {len(new_ids)} 道新候选引理：{', '.join(new_ids[:8])}")
+                        for c in passed[:8]:
+                            summary = (c.get("plain_zh") or "").replace("\n", " ")[:90]
+                            log(
+                                f"  - [{prob}] {c['id']} (pts={c.get('points')}, role={c.get('role')}, "
+                                f"rep={c.get('reported_users')}, pend={c.get('pending_verifications')})"
+                                + (f" | {summary}" if summary else "")
                             )
+                        prompt = build_attack_prompt(new_ids, prob, args.site)
+                        if agy_bin and not args.notify_only:
+                            launch_agy_worker(agy_bin, prob, new_ids, prompt, guard, args.site)
+                        else:
+                            copied = copy_to_clipboard_windows(prompt)
+                            log(f"[{prob}] 已自动复制抢题指令到剪贴板: {'成功' if copied else '失败'}")
+                            if not args.no_popup:
+                                popup_alert_async(
+                                    f"{prob} 发现 {len(new_ids)} 道新题",
+                                    f"研究台 [{prob}] 新候选引理：\n"
+                                    + "\n".join(f"• {tid}" for tid in new_ids[:6])
+                                    + "\n\n抢题指令已自动复制到剪贴板，可直接粘贴给 Agent 开干！",
+                                )
                 else:
                     new_non_candidate_total += len(new_all)
 
@@ -583,7 +741,7 @@ def main() -> int:
                 total_seen = sum(len(v) for v in seen_by_problem.values())
                 log(
                     f"本轮扫描 {len(results)}/{len(problems)} 个研究台完成（耗时 {elapsed:.1f}s）："
-                    f"无新增候选基础题（累计基线 {total_seen} 题，新增非候选 {new_non_candidate_total} 题）。"
+                    f"无有效新候选（累计基线 {total_seen} 题，预筛跳过 {prefilter_skipped_total} 题，新增非候选 {new_non_candidate_total} 题）。"
                 )
         except KeyboardInterrupt:
             log("收到中断信号，监控退出。")
