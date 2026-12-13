@@ -1,0 +1,6 @@
+﻿.watch_tasks_seen.json
+.watch_tasks_agy.lock
+watch_tasks_logs/
+goldbach-work/
+goldbach-proofs-cli/
+__pycache__/

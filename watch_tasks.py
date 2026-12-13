@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""多研究台新题监控脚本（Windows / Python 3.10+ 零外部依赖）。
+
+特性：
+1. 默认每 60 秒检查一次全部 11 个有效研究台，并自动设置 GOLDBACH_SITE=https://www.goldbach.tech。
+2. 支持两种监控模式：
+   - catalogue（默认，官方 join-zh.txt 推荐）：调用 `catalogue-status --problem <desk>`，
+     复用本地清单缓存，且能捕获所有新发布的低分/基础题（避免 `tasks --limit` 因高分排序漏掉新题）。
+   - tasks：直接调用 `tasks --problem <desk> --compact --limit <N>`，按低分/非 cut/非超难题筛选。
+3. 使用线程池并发轮询多研究台，单轮检查仅需数秒；按研究台独立维护已见题号基线。
+4. 发现新候选引理时：
+   - 响 Windows 提示音并打印带时间戳日志；
+   - 若本机检测到 `agy`（Antigravity CLI），通过文件锁 + 内存并发锁保证同一时刻仅启动一个
+     `agy --dangerously-skip-permissions -p` 攻关任务，并在提示词中显式传入 `--problem <desk>`；
+   - 若本机未安装 `agy`（或并发锁占用中），自动将抢题指令复制到 Windows 剪贴板并弹出非阻塞提示框。
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+try:
+    import winsound
+except ImportError:  # 非 Windows 兜底
+    winsound = None  # type: ignore[assignment]
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+CLI_SCRIPT = SCRIPT_DIR / "goldbach-proofs-cli" / "goldbach_cli.py"
+WORK_DIR = SCRIPT_DIR / "goldbach-work"
+STATE_FILE = SCRIPT_DIR / ".watch_tasks_seen.json"
+LOCK_FILE = SCRIPT_DIR / ".watch_tasks_agy.lock"
+LOG_DIR = SCRIPT_DIR / "watch_tasks_logs"
+DEFAULT_SITE = "https://www.goldbach.tech"
+
+DEFAULT_PROBLEMS = (
+    "goldbach",
+    "erdos",
+    "odd-perfect",
+    "quadratic-primes",
+    "legendre",
+    "twin-primes",
+    "planar-jacobian",
+    "no-three-in-line",
+    "log-rank",
+    "joshi-abc",
+    "tfc",
+)
+
+# 默认过滤掉明显属于历史拆题或开放猜想的 ID 关键词
+EXCLUDED_ID_SUBSTRINGS = (
+    "-cut-",
+    "conjecture",
+    "-open",
+    "frontier",
+    "-research-",
+)
+
+
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(msg: str) -> None:
+    print(f"[{now_str()}] {msg}", flush=True)
+
+
+def build_cli_env(site: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["GOLDBACH_SITE"] = site.rstrip("/")
+    return env
+
+
+def find_agy_executable() -> str | None:
+    """检查 PATH 及 Windows 默认安装目录是否存在 agy。"""
+    found = shutil.which("agy")
+    if found:
+        return found
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        default_win = Path(local_app_data) / "agy" / "bin" / "agy.exe"
+        if default_win.is_file():
+            return str(default_win)
+    home_bin = Path.home() / ".local" / "bin" / "agy"
+    if home_bin.is_file():
+        return str(home_bin)
+    return None
+
+
+def beep_alert() -> None:
+    """发出 Windows 提示音。"""
+    if winsound is not None:
+        try:
+            winsound.Beep(1046, 180)
+            winsound.Beep(1318, 240)
+            return
+        except RuntimeError:
+            try:
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                return
+            except RuntimeError:
+                pass
+    print("\a", end="", flush=True)
+
+
+def copy_to_clipboard_windows(text: str) -> bool:
+    """使用 Win32 API (CF_UNICODETEXT) 将 UTF-16 文本写入 Windows 剪贴板，避免中文乱码。"""
+    if os.name != "nt":
+        return False
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    if not user32.OpenClipboard(None):
+        return False
+    hmem = None
+    try:
+        user32.EmptyClipboard()
+        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not hmem:
+            return False
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            return False
+        hmem = None  # 所有权已移交剪贴板
+        return True
+    finally:
+        if hmem:
+            kernel32.GlobalFree(hmem)
+        user32.CloseClipboard()
+
+
+def popup_alert_async(title: str, message: str) -> None:
+    """在后台线程弹出非阻塞 Windows 提示框，不阻塞主监控循环。"""
+    if os.name != "nt":
+        return
+
+    def _show() -> None:
+        try:
+            MB_OK = 0x0
+            MB_ICONINFORMATION = 0x40
+            MB_TOPMOST = 0x40000
+            ctypes.windll.user32.MessageBoxW(
+                None, message, title, MB_OK | MB_ICONINFORMATION | MB_TOPMOST
+            )
+        except Exception as exc:
+            log(f"弹窗提示失败: {exc}")
+
+    threading.Thread(target=_show, daemon=True).start()
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        SYNCHRONIZE = 0x00100000
+        handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+class AgyConcurrencyGuard:
+    """进程内锁 + 文件锁，确保同一时间只运行一个 agy 攻关任务。"""
+
+    def __init__(self, lock_path: Path) -> None:
+        self._lock_path = lock_path
+        self._thread_lock = threading.Lock()
+        self._active_task: str | None = None
+
+    def try_acquire(self, task_id: str) -> bool:
+        with self._thread_lock:
+            if self._active_task is not None:
+                return False
+            if self._lock_path.exists():
+                try:
+                    info = json.loads(self._lock_path.read_text(encoding="utf-8"))
+                    pid = int(info.get("pid", 0))
+                    if is_pid_alive(pid):
+                        return False
+                except (OSError, ValueError):
+                    pass
+                self._lock_path.unlink(missing_ok=True)
+            payload = {
+                "pid": os.getpid(),
+                "task_id": task_id,
+                "started_at": now_str(),
+            }
+            tmp = self._lock_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._lock_path)
+            self._active_task = task_id
+            return True
+
+    def release(self) -> None:
+        with self._thread_lock:
+            self._active_task = None
+            self._lock_path.unlink(missing_ok=True)
+
+    @property
+    def active_task(self) -> str | None:
+        with self._thread_lock:
+            return self._active_task
+
+
+def load_seen_state(path: Path) -> dict[str, set[str]]:
+    """加载各研究台已记录题号；自动兼容旧版单研究台 seen_ids 格式。"""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        by_problem = data.get("seen_by_problem")
+        if isinstance(by_problem, dict):
+            return {
+                str(prob): {str(x) for x in ids}
+                for prob, ids in by_problem.items()
+                if isinstance(ids, list)
+            }
+        # 兼容旧版格式
+        legacy_ids = data.get("seen_ids")
+        if isinstance(legacy_ids, list):
+            legacy_prob = str(data.get("problem") or "goldbach")
+            return {legacy_prob: {str(x) for x in legacy_ids}}
+    except (OSError, ValueError) as exc:
+        log(f"警告：读取历史记录 {path.name} 失败，将重新建立基线（{exc}）")
+    return {}
+
+
+def save_seen_state(path: Path, seen_by_problem: dict[str, set[str]], mode: str) -> None:
+    counts = {prob: len(ids) for prob, ids in sorted(seen_by_problem.items())}
+    payload = {
+        "mode": mode,
+        "updated_at": now_str(),
+        "total_count": sum(counts.values()),
+        "counts": counts,
+        "seen_by_problem": {
+            prob: sorted(ids) for prob, ids in sorted(seen_by_problem.items())
+        },
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def run_goldbach_cli(cli_args: list[str], site: str, timeout: int = 60) -> dict[str, Any]:
+    cmd = [sys.executable, str(CLI_SCRIPT), *cli_args]
+    proc = subprocess.run(
+        cmd,
+        env=build_cli_env(site),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"CLI 执行失败 (exit={proc.returncode}): {err}")
+    return json.loads(proc.stdout)
+
+
+def is_candidate_id(task_id: str, include_conjectures: bool = False) -> bool:
+    low = task_id.lower()
+    if "-cut-" in low or low.startswith("l-goldbach-cut-"):
+        return False
+    if not include_conjectures:
+        for kw in EXCLUDED_ID_SUBSTRINGS:
+            if kw in low:
+                return False
+    return True
+
+
+def fetch_poll_snapshot(
+    mode: str,
+    problem: str,
+    limit: int,
+    max_points: int,
+    include_conjectures: bool,
+    site: str,
+) -> tuple[set[str], list[dict[str, Any]]]:
+    """返回单个研究台的 (本轮观测到的全量 ID 集合, 通过基础筛选的候选列表)。"""
+    if mode == "catalogue":
+        data = run_goldbach_cli(["catalogue-status", "--problem", problem], site=site)
+        gaps = data.get("gaps") or []
+        all_ids = {str(g["id"]) for g in gaps if isinstance(g, dict) and g.get("id")}
+        candidates: list[dict[str, Any]] = []
+        for g in gaps:
+            if not isinstance(g, dict):
+                continue
+            tid = str(g.get("id") or "")
+            if not tid or g.get("proved") or g.get("generated"):
+                continue
+            if not is_candidate_id(tid, include_conjectures=include_conjectures):
+                continue
+            candidates.append({"id": tid, "points": None, "statement_chars": None})
+        return all_ids, candidates
+
+    # mode == "tasks"
+    data = run_goldbach_cli(
+        ["tasks", "--problem", problem, "--compact", "--limit", str(limit)],
+        site=site,
+    )
+    tasks = data.get("tasks") or []
+    all_ids = {str(t["id"]) for t in tasks if isinstance(t, dict) and t.get("id")}
+    candidates = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("id") or "")
+        if not tid or t.get("hard_flag") or t.get("challenge_only"):
+            continue
+        if not is_candidate_id(tid, include_conjectures=include_conjectures):
+            continue
+        pts = t.get("points")
+        if isinstance(pts, int) and pts > max_points:
+            continue
+        candidates.append(
+            {
+                "id": tid,
+                "points": pts,
+                "statement_chars": t.get("statement_chars"),
+                "reported_users": t.get("reported_users"),
+                "pending_verifications": t.get("pending_verifications"),
+                "track": t.get("track"),
+            }
+        )
+    # 优先低分、低并发、短题面
+    candidates.sort(
+        key=lambda x: (
+            x.get("points") if isinstance(x.get("points"), int) else 999999,
+            x.get("pending_verifications") or 0,
+            x.get("reported_users") or 0,
+            x.get("statement_chars") or 999999,
+        )
+    )
+    return all_ids, candidates
+
+
+def build_attack_prompt(task_ids: list[str], problem: str, site: str) -> str:
+    id_list = "、".join(task_ids[:5])
+    first_id = task_ids[0]
+    return (
+        f"研究台 {problem} 刚刚出现新候选引理：{id_list}。\n"
+        f"请立即在工作目录 {WORK_DIR} 中使用官方 CLI {CLI_SCRIPT}（环境变量 GOLDBACH_SITE={site}，所有命令均带上 --problem {problem}）按顺序处理：\n"
+        f"1. 对 {first_id}（若已关闭或为开放猜想则顺延列表下一题）运行 prepare <ID> --problem {problem} 核查冻结命题与模板；\n"
+        f"2. 确认其非开放猜想且具备常规 Lean 4 证明路径后，立刻运行 report <ID> --problem {problem} 获取 lease_id，"
+        f"并在实际研究进程存活期间每 60 秒运行 renew-report LEASE_ID --problem {problem}；\n"
+        f"3. 从最新 origin/main 切出专用分支，编写无 sorry、无新增公理且通过本地静态守卫与 lake build 编译的 Lean 4 证明并 git commit；\n"
+        f"4. 使用 submit --problem {problem} --gap <ID> --model gemini-4-neon --harness antigravity --harness-version unknown 保密直传，"
+        f"随后在同一提交运行 status --problem {problem} --gap <ID> --wait 查看权威核验裁决；\n"
+        f"5. 严禁在核验 ACCEPTED 前执行 git push 到公开分支或创建 PR！"
+    )
+
+
+def launch_agy_worker(
+    agy_bin: str,
+    problem: str,
+    task_ids: list[str],
+    prompt: str,
+    guard: AgyConcurrencyGuard,
+    site: str,
+) -> None:
+    lead_id = task_ids[0]
+    if not guard.try_acquire(f"{problem}:{lead_id}"):
+        log(f"并发锁占用中（当前正在攻关 {guard.active_task or '另一进程任务'}），跳过自动启动 agy，已改用剪贴板/提示通知。")
+        copied = copy_to_clipboard_windows(prompt)
+        log(f"抢题指令复制到剪贴板: {'成功' if copied else '失败'}")
+        return
+
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file = LOG_DIR / f"{lead_id}_{ts}.log"
+
+    def _run() -> None:
+        log(f"启动 agy 自动攻关 [{problem}] {lead_id}，日志输出至: {log_file}")
+        try:
+            with log_file.open("w", encoding="utf-8") as fh:
+                proc = subprocess.run(
+                    [agy_bin, "--dangerously-skip-permissions", "-p", prompt],
+                    cwd=str(SCRIPT_DIR),
+                    env=build_cli_env(site),
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            log(f"agy 任务 [{problem}] {lead_id} 已结束（exit={proc.returncode}），详情见 {log_file}")
+        except Exception as exc:
+            log(f"启动或运行 agy 失败（[{problem}] {lead_id}）: {exc}")
+        finally:
+            guard.release()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def parse_problems(args: argparse.Namespace) -> list[str]:
+    if args.problem:
+        raw = args.problem
+    elif args.problems:
+        raw = args.problems
+    else:
+        return list(DEFAULT_PROBLEMS)
+    items = [p.strip() for p in raw.split(",") if p.strip()]
+    return items or list(DEFAULT_PROBLEMS)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="多研究台新题监控脚本（默认每 60 秒扫描全部 11 个有效研究台）。")
+    parser.add_argument(
+        "--problems",
+        default=",".join(DEFAULT_PROBLEMS),
+        help="逗号分隔的研究台列表，默认全部 11 个有效研究台",
+    )
+    parser.add_argument(
+        "--problem",
+        default=None,
+        help="（兼容旧参数）若指定则仅监控该单个研究台（也支持逗号分隔）",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("catalogue", "tasks"),
+        default="catalogue",
+        help="catalogue=官方推荐的缓存清单增量监控（可捕获全部新题）；tasks=直接拉取 tasks --compact",
+    )
+    parser.add_argument("--limit", type=int, default=100, help="tasks 模式下的 --limit 参数，默认 100")
+    parser.add_argument("--interval", type=int, default=60, help="轮询间隔（秒），默认 60")
+    parser.add_argument("--max-points", type=int, default=500, help="tasks 模式下筛选候选的积分上限，默认 500")
+    parser.add_argument("--workers", type=int, default=6, help="并发拉取研究台的线程数，默认 6")
+    parser.add_argument("--site", default=DEFAULT_SITE, help=f"研究台 URL，默认 {DEFAULT_SITE}")
+    parser.add_argument("--include-conjectures", action="store_true", help="不过滤 ID 中含 conjecture/open/frontier 的题目")
+    parser.add_argument("--notify-only", action="store_true", help="即使检测到 agy 也仅复制剪贴板并弹窗提醒")
+    parser.add_argument("--no-popup", action="store_true", help="禁用 Windows 弹窗（仅提示音+日志+剪贴板）")
+    parser.add_argument("--once", action="store_true", help="仅执行一轮检测后退出（用于初始化基线或测试）")
+    return parser.parse_args()
+
+
+def poll_all_problems(
+    problems: list[str],
+    args: argparse.Namespace,
+) -> tuple[dict[str, tuple[set[str], list[dict[str, Any]]]], dict[str, str]]:
+    results: dict[str, tuple[set[str], list[dict[str, Any]]]] = {}
+    errors: dict[str, str] = {}
+    max_workers = max(1, min(args.workers, len(problems)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        fut_map = {
+            pool.submit(
+                fetch_poll_snapshot,
+                args.mode,
+                prob,
+                args.limit,
+                args.max_points,
+                args.include_conjectures,
+                args.site,
+            ): prob
+            for prob in problems
+        }
+        for fut in as_completed(fut_map):
+            prob = fut_map[fut]
+            try:
+                results[prob] = fut.result()
+            except Exception as exc:
+                errors[prob] = str(exc)
+    return results, errors
+
+
+def main() -> int:
+    args = parse_args()
+    if not CLI_SCRIPT.is_file():
+        log(f"错误：未找到官方 CLI 脚本 {CLI_SCRIPT}")
+        return 1
+    if args.interval < 60:
+        log("警告：为遵守平台频率规范，已将轮询间隔下限修正为 60 秒。")
+        args.interval = 60
+
+    problems = parse_problems(args)
+    agy_bin = find_agy_executable()
+    log(
+        f"监控启动 | problems={len(problems)} ({','.join(problems)}) | mode={args.mode} | "
+        f"interval={args.interval}s | site={args.site} | "
+        f"agy={'已找到: ' + agy_bin if agy_bin else '未安装（降级为剪贴板+弹窗）'}"
+    )
+    guard = AgyConcurrencyGuard(LOCK_FILE)
+    seen_by_problem = load_seen_state(STATE_FILE)
+
+    while True:
+        try:
+            t0 = time.monotonic()
+            results, errors = poll_all_problems(problems, args)
+            elapsed = time.monotonic() - t0
+            for prob, err in errors.items():
+                log(f"研究台 [{prob}] 检查异常（下一轮重试）: {err}")
+
+            state_dirty = False
+            initialized: list[str] = []
+            triggered_count = 0
+            new_non_candidate_total = 0
+
+            for prob in problems:
+                if prob not in results:
+                    continue
+                all_ids, candidates = results[prob]
+                if prob not in seen_by_problem:
+                    seen_by_problem[prob] = set(all_ids)
+                    state_dirty = True
+                    initialized.append(f"{prob}={len(all_ids)}")
+                    continue
+
+                seen = seen_by_problem[prob]
+                new_candidates = [c for c in candidates if c["id"] not in seen]
+                new_all = all_ids - seen
+                if new_all:
+                    seen.update(new_all)
+                    state_dirty = True
+                if new_candidates:
+                    triggered_count += len(new_candidates)
+                    new_ids = [c["id"] for c in new_candidates]
+                    beep_alert()
+                    log(f"[{prob}] 发现 {len(new_ids)} 道新候选引理：{', '.join(new_ids[:8])}")
+                    for c in new_candidates[:8]:
+                        log(
+                            f"  - [{prob}] {c['id']} (pts={c.get('points')}, chars={c.get('statement_chars')}, "
+                            f"rep={c.get('reported_users')}, pend={c.get('pending_verifications')})"
+                        )
+                    prompt = build_attack_prompt(new_ids, prob, args.site)
+                    if agy_bin and not args.notify_only:
+                        launch_agy_worker(agy_bin, prob, new_ids, prompt, guard, args.site)
+                    else:
+                        copied = copy_to_clipboard_windows(prompt)
+                        log(f"[{prob}] 已自动复制抢题指令到剪贴板: {'成功' if copied else '失败'}")
+                        if not args.no_popup:
+                            popup_alert_async(
+                                f"{prob} 发现 {len(new_ids)} 道新题",
+                                f"研究台 [{prob}] 新候选引理：\n"
+                                + "\n".join(f"• {tid}" for tid in new_ids[:6])
+                                + "\n\n抢题指令已自动复制到剪贴板，可直接粘贴给 Agent 开干！",
+                            )
+                else:
+                    new_non_candidate_total += len(new_all)
+
+            if state_dirty:
+                save_seen_state(STATE_FILE, seen_by_problem, args.mode)
+
+            if initialized:
+                log(f"已为 {len(initialized)} 个新研究台建立基线（耗时 {elapsed:.1f}s）：{', '.join(initialized)}")
+            elif triggered_count == 0:
+                total_seen = sum(len(v) for v in seen_by_problem.values())
+                log(
+                    f"本轮扫描 {len(results)}/{len(problems)} 个研究台完成（耗时 {elapsed:.1f}s）："
+                    f"无新增候选基础题（累计基线 {total_seen} 题，新增非候选 {new_non_candidate_total} 题）。"
+                )
+        except KeyboardInterrupt:
+            log("收到中断信号，监控退出。")
+            return 0
+        except Exception as exc:
+            log(f"本轮检查异常（将在下一轮重试）: {exc}")
+
+        if args.once:
+            return 0
+        try:
+            time.sleep(args.interval)
+        except KeyboardInterrupt:
+            log("收到中断信号，监控退出。")
+            return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
