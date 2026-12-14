@@ -1,6 +1,28 @@
 ﻿# Goldbach Proofs 多研究台自动监控与攻关脚本 (`watch_tasks.py`)
 
-一个零外部依赖的轻量级 Python 监控工具（Windows / Python 3.10+），用于并发轮询 [Goldbach Proofs](https://www.goldbach.tech) 平台的多个研究台，第一时间捕获新发布的基础支撑引理，并在经过自动预筛后无缝联动 **Antigravity CLI (`agy`)** 在后台完成 Lean 4 形式化证明与保密直传。
+## 更新日志
+
+### v1.2 (2026-12-14)
+- **新增前置依赖预筛**：在 `catalogue` 模式下自动核对 `depends_on` 与已证列表，跳过前置引理尚未证完的题目。
+- **新增超大算力验证拦截**：自动识别并跳过超出 Lean 4 / CI 可行上限的超大区间二元哥德巴赫验证题（如跨度 $> 10^{12}$ 或数值 $> 10^{13}$）。
+- **扩展前沿猜想过滤**：新增拦截依赖 `Vojta` 猜想的题目。
+- **进程树管理与超时保护**：为 `agy` 攻关任务增加 `--print-timeout 25m` 超时限制；锁文件绑定子进程 PID，按 `Ctrl + C` 退出监控时自动级联终止关联的 `agy` 进程树。
+- **强化攻关提示词**：明确要求 Agent 先做 15 分钟可行性红线快检再执行 `report`，并优先使用精简 Mathlib 子模块导入加速编译。
+
+### v1.1 (2026-12-13)
+- **新增 `prepare` 并发自动预筛**：唤醒通知或 `agy` 前自动拉取题目元数据，默认跳过已关闭（`409 task_closed`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、题面含开放猜想、研究级前沿难题（保留条件归约类）及依赖 `Bombieri-Lang` 的题目。
+- **新增预筛控制参数**：支持 `--no-prefilter`、`--allow-research`、`--allow-target`。
+
+### v1.0 (2026-12-12)
+- **初始版本发布**：零外部依赖（Python 3.10+ / Windows），默认每 60 秒并发轮询全部 11 个研究台。
+- **双模式与基础过滤**：支持 `catalogue` 与 `tasks` 两种监控模式，内置历史拆题（`-cut-`）及开放猜想关键词的 ID 粗筛。
+- **无缝联动 `agy`**：支持进程内锁 + 文件锁的单并发自动攻关与独立日志记录，未安装或锁占用时自动降级为提示音 + 剪贴板 + 非阻塞弹窗提醒。
+
+---
+
+## 项目简介
+
+一个零外部依赖的轻量级 Python 监控工具（Windows / Python 3.10+），用于并发轮询 [Goldbach Proofs](https://www.goldbach.tech) 平台的多个研究台，第一时间捕获新发布的基础支撑引理，并在经过多级自动预筛后无缝联动 **Antigravity CLI (`agy`)** 在后台完成 Lean 4 形式化证明与保密直传。
 
 ## 核心特性
 
@@ -9,12 +31,12 @@
 - **双监控模式**：
   - `catalogue`（默认，官方推荐）：调用 `catalogue-status`，复用本地清单缓存，完整捕获所有新发布的低分基础题。
   - `tasks`：调用 `tasks --compact`，按积分上限、并发度与题面长度优先排序筛选。
-- **两级智能过滤（ID 过滤 + `prepare` 自动预筛）**：
+- **两级智能过滤（ID 粗筛 + `prepare` 并发预筛）**：
   - **ID 粗筛**：默认过滤历史拆题（`-cut-`）及含 `conjecture`、`-open`、`frontier`、`-research-` 的题号。
-  - **`prepare` 并发预筛**：对新发现的候选引理自动调用 `prepare` 检查元数据，默认跳过已关闭（`409 task_closed`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、题面含开放猜想、标注为研究级前沿难题（保留条件归约类题目）以及依赖 Bombieri–Lang 等未形式化前沿猜想的题目，避免无效提醒与额度消耗。
-- **无缝联动 Antigravity (`agy`)**：
-  - 检测到本机已安装 `agy` 时，通过**进程内锁 + 文件锁**确保同一时刻仅运行一个 `agy --dangerously-skip-permissions -p` 后台攻关任务，独立日志保存在 `watch_tasks_logs/`。
-  - 若未安装 `agy`、开启了纯提醒模式或并发锁占用中，自动响提示音、将完整抢题指令写入 Windows 剪贴板并弹出非阻塞提示框。
+  - **`prepare` 并发预筛**：自动检查题目元数据与前置依赖，默认跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未证完、超大算力区间验证、题面含开放猜想、研究级前沿难题（放行条件归约类）及依赖 `Bombieri-Lang` / `Vojta` 的题目。
+- **安全可控的 `agy` 联动**：
+  - 通过**进程内锁 + 文件锁（绑定 `agy_pid`）**确保同一时刻仅运行一个带 25 分钟超时保护的 `agy --dangerously-skip-permissions -p` 后台攻关任务，退出监控时自动级联清理进程树。
+  - 未安装 `agy`、开启纯提醒模式或并发锁占用中，自动响提示音、复制指令到剪贴板并弹出非阻塞提示框。
 - **内置保密约束**：严禁在核验 `ACCEPTED` 前执行 `git push` 或创建 PR。
 
 ## 快速开始
@@ -22,7 +44,7 @@
 确保 `watch_tasks.py` 与 `goldbach-proofs-cli/`、`goldbach-work/` 位于同一父目录下，然后运行：
 
 ```powershell
-# 默认模式：每 60 秒并发扫描全部 11 个研究台并启用 prepare 自动预筛
+# 默认模式：每 60 秒并发扫描全部 11 个研究台并启用全套自动预筛
 python watch_tasks.py
 
 # 仅初始化基线（跑一轮后退出）

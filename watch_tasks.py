@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -197,12 +198,25 @@ def is_pid_alive(pid: int) -> bool:
 
 
 class AgyConcurrencyGuard:
-    """进程内锁 + 文件锁，确保同一时间只运行一个 agy 攻关任务。"""
+    """进程内锁 + 文件锁，确保同一时间只运行一个 agy 攻关任务，并支持退出时级联终止 agy 进程树。"""
 
     def __init__(self, lock_path: Path) -> None:
         self._lock_path = lock_path
         self._thread_lock = threading.Lock()
         self._active_task: str | None = None
+        self._active_proc: subprocess.Popen[str] | None = None
+
+    def _write_lock(self, task_id: str, agy_pid: int | None = None) -> None:
+        payload: dict[str, Any] = {
+            "pid": os.getpid(),
+            "task_id": task_id,
+            "started_at": now_str(),
+        }
+        if agy_pid is not None:
+            payload["agy_pid"] = agy_pid
+        tmp = self._lock_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self._lock_path)
 
     def try_acquire(self, task_id: str) -> bool:
         with self._thread_lock:
@@ -212,25 +226,45 @@ class AgyConcurrencyGuard:
                 try:
                     info = json.loads(self._lock_path.read_text(encoding="utf-8"))
                     pid = int(info.get("pid", 0))
-                    if is_pid_alive(pid):
+                    agy_pid = int(info.get("agy_pid", 0) or 0)
+                    if is_pid_alive(pid) or is_pid_alive(agy_pid):
                         return False
                 except (OSError, ValueError):
                     pass
                 self._lock_path.unlink(missing_ok=True)
-            payload = {
-                "pid": os.getpid(),
-                "task_id": task_id,
-                "started_at": now_str(),
-            }
-            tmp = self._lock_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self._lock_path)
+            self._write_lock(task_id)
             self._active_task = task_id
             return True
+
+    def bind_process(self, proc: subprocess.Popen[str]) -> None:
+        with self._thread_lock:
+            self._active_proc = proc
+            if self._active_task is not None:
+                self._write_lock(self._active_task, agy_pid=proc.pid)
+
+    def terminate_active(self) -> None:
+        with self._thread_lock:
+            proc = self._active_proc
+            task = self._active_task
+        if proc is not None and proc.poll() is None:
+            log(f"正在结束关联的 agy 进程树（PID={proc.pid}, task={task}）...")
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True,
+                        timeout=15,
+                    )
+                else:
+                    proc.terminate()
+            except Exception as exc:
+                log(f"结束 agy 进程树失败（PID={proc.pid}）: {exc}")
+        self.release()
 
     def release(self) -> None:
         with self._thread_lock:
             self._active_task = None
+            self._active_proc = None
             self._lock_path.unlink(missing_ok=True)
 
     @property
@@ -304,6 +338,7 @@ def run_goldbach_cli(
 def evaluate_gap_prefilter(
     gap: dict[str, Any],
     *,
+    proved_ids: set[str] | None = None,
     allow_research: bool = False,
     allow_target: bool = False,
 ) -> tuple[bool, str]:
@@ -316,6 +351,13 @@ def evaluate_gap_prefilter(
     role = str(gap.get("role") or "").strip().lower()
     if not allow_target and role == "target":
         return False, "终极总目标(role=target)"
+
+    # 若前置依赖中存在尚未证完的题目，说明当前尚不具备直接装配条件
+    deps = gap.get("depends_on") or []
+    if proved_ids is not None and isinstance(deps, list) and deps:
+        unproved = [str(d) for d in deps if str(d) not in proved_ids]
+        if unproved:
+            return False, f"前置依赖未证完({', '.join(unproved[:3])})"
 
     plain = gap.get("plain_statement")
     if isinstance(plain, dict):
@@ -331,6 +373,25 @@ def evaluate_gap_prefilter(
         brief_low = f"{brief.get('zh') or ''}\n{brief.get('en') or ''}".lower()
     else:
         brief_low = str(brief or "").lower()
+
+    stmt = str(gap.get("statement") or "")
+    stmt_low = stmt.lower()
+    tid_low = str(gap.get("id") or "").lower()
+
+    # 拦截超出 Lean 4 / CI 物理算力上限的超大区间二元哥德巴赫验证题
+    # （例如 [6.25e11, 4e18] 内全部偶数写成两素数之和）
+    is_binary_goldbach_range = (
+        ("p.prime" in stmt_low and "q.prime" in stmt_low and "p + q = n" in stmt_low)
+        or ("两个素数之和" in plain_zh and "区间" in plain_zh)
+        or ("sum of two primes" in plain_low and "interval" in plain_low)
+        or ("finite-standard-middle" in tid_low)
+    )
+    if is_binary_goldbach_range:
+        nums = [int(x) for x in re.findall(r"\b\d{10,}\b", stmt)]
+        if nums:
+            span = (max(nums) - min(nums)) if len(nums) >= 2 else max(nums)
+            if max(nums) > 10**13 or span > 10**12:
+                return False, f"超大算力区间验证(跨度约 {span:.2e}，超出 CI 可行上限)"
 
     if not allow_research:
         if any(k in plain_low for k in ("猜想", "conjecture", "open problem", "未解决")):
@@ -350,8 +411,8 @@ def evaluate_gap_prefilter(
         )
         if is_research_tagged and not is_conditional_reduction:
             return False, "标注为研究级前沿难题"
-        if any(k in brief_low for k in ("bombieri–lang", "bombieri-lang")):
-            return False, "依赖未形式化前沿猜想(Bombieri-Lang)"
+        if any(k in brief_low for k in ("bombieri–lang", "bombieri-lang", "vojta")):
+            return False, "依赖未形式化前沿猜想(Bombieri-Lang/Vojta)"
 
     return True, "通过预筛"
 
@@ -361,6 +422,7 @@ def prefilter_candidate(
     task_id: str,
     site: str,
     *,
+    proved_ids: set[str] | None = None,
     allow_research: bool = False,
     allow_target: bool = False,
 ) -> tuple[bool, str, dict[str, Any] | None]:
@@ -383,6 +445,7 @@ def prefilter_candidate(
         return False, "prepare返回格式异常", None
     ok, reason = evaluate_gap_prefilter(
         gap,
+        proved_ids=proved_ids,
         allow_research=allow_research,
         allow_target=allow_target,
     )
@@ -393,6 +456,7 @@ def prefilter_candidates_batch(
     problem: str,
     candidates: list[dict[str, Any]],
     args: argparse.Namespace,
+    proved_ids: set[str] | None = None,
     max_checks: int = 20,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
     """并发对新发现的候选列表运行 prepare 预筛，返回 (通过列表, 被跳过列表[(id, reason)])。"""
@@ -411,6 +475,7 @@ def prefilter_candidates_batch(
                 problem,
                 c["id"],
                 args.site,
+                proved_ids=proved_ids,
                 allow_research=args.allow_research,
                 allow_target=args.allow_target,
             ): c
@@ -460,12 +525,17 @@ def fetch_poll_snapshot(
     max_points: int,
     include_conjectures: bool,
     site: str,
-) -> tuple[set[str], list[dict[str, Any]]]:
-    """返回单个研究台的 (本轮观测到的全量 ID 集合, 通过基础筛选的候选列表)。"""
+) -> tuple[set[str], list[dict[str, Any]], set[str] | None]:
+    """返回单个研究台的 (全量 ID 集合, 通过基础筛选的候选列表, 已证明 ID 集合或 None)。"""
     if mode == "catalogue":
         data = run_goldbach_cli(["catalogue-status", "--problem", problem], site=site)
         gaps = data.get("gaps") or []
         all_ids = {str(g["id"]) for g in gaps if isinstance(g, dict) and g.get("id")}
+        proved_ids = {
+            str(g["id"])
+            for g in gaps
+            if isinstance(g, dict) and g.get("id") and g.get("proved")
+        }
         candidates: list[dict[str, Any]] = []
         for g in gaps:
             if not isinstance(g, dict):
@@ -476,7 +546,7 @@ def fetch_poll_snapshot(
             if not is_candidate_id(tid, include_conjectures=include_conjectures):
                 continue
             candidates.append({"id": tid, "points": None, "statement_chars": None})
-        return all_ids, candidates
+        return all_ids, candidates, proved_ids
 
     # mode == "tasks"
     data = run_goldbach_cli(
@@ -516,19 +586,24 @@ def fetch_poll_snapshot(
             x.get("statement_chars") or 999999,
         )
     )
-    return all_ids, candidates
+    return all_ids, candidates, None
 
 
 def build_attack_prompt(task_ids: list[str], problem: str, site: str) -> str:
     id_list = "、".join(task_ids[:5])
     first_id = task_ids[0]
     return (
-        f"研究台 {problem} 刚刚出现新候选引理：{id_list}。\n"
+        f"研究台 {problem} 刚刚出现通过预筛的新候选引理：{id_list}。\n"
         f"请立即在工作目录 {WORK_DIR} 中使用官方 CLI {CLI_SCRIPT}（环境变量 GOLDBACH_SITE={site}，所有命令均带上 --problem {problem}）按顺序处理：\n"
-        f"1. 对 {first_id}（若已关闭或为开放猜想则顺延列表下一题）运行 prepare <ID> --problem {problem} 核查冻结命题与模板；\n"
-        f"2. 确认其非开放猜想且具备常规 Lean 4 证明路径后，立刻运行 report <ID> --problem {problem} 获取 lease_id，"
+        f"1. 【必须先做可行性快检，严禁未评估就 report】对 {first_id} 运行 prepare <ID> --problem {problem} 核查冻结命题与依赖。"
+        f"如果命中以下任一红线，立刻跳过并顺延列表下一题；若列表全部命中红线，则直接用中文简短说明原因并立刻结束退出（绝不报备、绝不写代码）：\n"
+        f"   - 已关闭（409 task_closed）或带 hard_flag；\n"
+        f"   - 属于无条件开放猜想（强哥德巴赫、Chowla、Morton-Silverman、全维 Merel、Vojta、Bombieri-Lang 等）或无前置拆解的前沿大定理；\n"
+        f"   - 属于超出 Lean 4 / CI 算力与 16 MiB 体积上限的超大暴力验证（例如跨度 > 10^12 的强哥德巴赫偶数区间验证）；\n"
+        f"   - 依赖的前置引理尚未在 origin/main 备齐且难以在 15 分钟内独立自证。\n"
+        f"2. 只有确认该题具备 15 分钟内清晰可行的 Lean 4 证明路径后，才运行 report <ID> --problem {problem} 获取 lease_id，"
         f"并在实际研究进程存活期间每 60 秒运行 renew-report LEASE_ID --problem {problem}；\n"
-        f"3. 从最新 origin/main 切出专用分支，编写无 sorry、无新增公理且通过本地静态守卫与 lake build 编译的 Lean 4 证明并 git commit；\n"
+        f"3. 从最新 origin/main 切出专用分支，优先使用精简 Mathlib 子模块导入加速编译，编写无 sorry、无新增公理且通过本地静态守卫与 lake build 编译的 Lean 4 证明并 git commit；\n"
         f"4. 使用 submit --problem {problem} --gap <ID> --model gemini-4-neon --harness antigravity --harness-version unknown 保密直传，"
         f"随后在同一提交运行 status --problem {problem} --gap <ID> --wait 查看权威核验裁决；\n"
         f"5. 严禁在核验 ACCEPTED 前执行 git push 到公开分支或创建 PR！"
@@ -558,8 +633,15 @@ def launch_agy_worker(
         log(f"启动 agy 自动攻关 [{problem}] {lead_id}，日志输出至: {log_file}")
         try:
             with log_file.open("w", encoding="utf-8") as fh:
-                proc = subprocess.run(
-                    [agy_bin, "--dangerously-skip-permissions", "-p", prompt],
+                proc = subprocess.Popen(
+                    [
+                        agy_bin,
+                        "--dangerously-skip-permissions",
+                        "--print-timeout",
+                        "25m",
+                        "-p",
+                        prompt,
+                    ],
                     cwd=str(SCRIPT_DIR),
                     env=build_cli_env(site),
                     stdout=fh,
@@ -568,7 +650,9 @@ def launch_agy_worker(
                     encoding="utf-8",
                     errors="replace",
                 )
-            log(f"agy 任务 [{problem}] {lead_id} 已结束（exit={proc.returncode}），详情见 {log_file}")
+                guard.bind_process(proc)
+                rc = proc.wait()
+            log(f"agy 任务 [{problem}] {lead_id} 已结束（exit={rc}），详情见 {log_file}")
         except Exception as exc:
             log(f"启动或运行 agy 失败（[{problem}] {lead_id}）: {exc}")
         finally:
@@ -624,8 +708,8 @@ def parse_args() -> argparse.Namespace:
 def poll_all_problems(
     problems: list[str],
     args: argparse.Namespace,
-) -> tuple[dict[str, tuple[set[str], list[dict[str, Any]]]], dict[str, str]]:
-    results: dict[str, tuple[set[str], list[dict[str, Any]]]] = {}
+) -> tuple[dict[str, tuple[set[str], list[dict[str, Any]], set[str] | None]], dict[str, str]]:
+    results: dict[str, tuple[set[str], list[dict[str, Any]], set[str] | None]] = {}
     errors: dict[str, str] = {}
     max_workers = max(1, min(args.workers, len(problems)))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -686,7 +770,7 @@ def main() -> int:
             for prob in problems:
                 if prob not in results:
                     continue
-                all_ids, candidates = results[prob]
+                all_ids, candidates, proved_ids = results[prob]
                 if prob not in seen_by_problem:
                     seen_by_problem[prob] = set(all_ids)
                     state_dirty = True
@@ -700,7 +784,9 @@ def main() -> int:
                     seen.update(new_all)
                     state_dirty = True
                 if new_candidates:
-                    passed, skipped = prefilter_candidates_batch(prob, new_candidates, args)
+                    passed, skipped = prefilter_candidates_batch(
+                        prob, new_candidates, args, proved_ids=proved_ids
+                    )
                     for stid, sreason in skipped:
                         prefilter_skipped_total += 1
                         log(f"[预筛跳过] [{prob}] {stid} | 原因: {sreason}")
@@ -744,7 +830,8 @@ def main() -> int:
                     f"无有效新候选（累计基线 {total_seen} 题，预筛跳过 {prefilter_skipped_total} 题，新增非候选 {new_non_candidate_total} 题）。"
                 )
         except KeyboardInterrupt:
-            log("收到中断信号，监控退出。")
+            log("收到中断信号，正在清理并退出...")
+            guard.terminate_active()
             return 0
         except Exception as exc:
             log(f"本轮检查异常（将在下一轮重试）: {exc}")
@@ -754,7 +841,8 @@ def main() -> int:
         try:
             time.sleep(args.interval)
         except KeyboardInterrupt:
-            log("收到中断信号，监控退出。")
+            log("收到中断信号，正在清理并退出...")
+            guard.terminate_active()
             return 0
 
 
