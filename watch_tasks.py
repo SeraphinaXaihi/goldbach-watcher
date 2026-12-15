@@ -622,8 +622,101 @@ def build_attack_prompt(task_ids: list[str], problem: str, site: str) -> str:
         f"3. 从最新 origin/main 切出专用分支，优先使用精简 Mathlib 子模块导入加速编译，编写无 sorry、无新增公理且通过本地静态守卫与 lake build 编译的 Lean 4 证明并 git commit；\n"
         f"4. 使用 submit --problem {problem} --gap <ID> --model gemini-4-neon --harness antigravity --harness-version unknown 保密直传，"
         f"随后在同一提交运行 status --problem {problem} --gap <ID> --wait 查看权威核验裁决；\n"
-        f"5. 严禁在核验 ACCEPTED 前执行 git push 到公开分支或创建 PR！"
+        f"5. 严禁在核验 ACCEPTED 前执行 git push 到公开分支或创建 PR！\n"
+        f"6. 最终回复的最后一行请务必用固定格式汇总结果（单行，便于监控台显示），例如：\n"
+        f"   [RESULT: ACCEPTED | <ID> | points=<分>] 或 [RESULT: CLOSED | <ID> | 409 task_closed] "
+        f"或 [RESULT: SUPERSEDED | <ID>] 或 [RESULT: REJECTED | <ID> | <原因>] 或 [RESULT: SKIPPED | <ID> | <原因>]"
     )
+
+
+def _extract_summary_line(log_text: str) -> str:
+    """从 agy 日志中提取最简洁的一行结论摘要。"""
+    lines = [ln.strip() for ln in log_text.splitlines() if ln.strip()]
+    # 过滤掉纯进度/分隔线
+    useful = [
+        ln
+        for ln in lines
+        if not ln.startswith(("root agent idle", "---", "===", "###", "> 注："))
+    ]
+    if not useful:
+        return ""
+    for ln in reversed(useful):
+        if ln.startswith("[RESULT:"):
+            return ln[:160]
+    for ln in useful:
+        if any(k in ln for k in ("ACCEPTED", "已关闭", "task_closed", "命中红线", "REJECTED", "superseded", "跳过")):
+            return ln[:140]
+    return useful[-1][:140]
+
+
+def summarize_agy_outcome(
+    problem: str,
+    task_ids: list[str],
+    rc: int,
+    log_file: Path,
+    site: str,
+    elapsed_s: float,
+) -> tuple[str, str]:
+    """解析 agy 任务最终完成状态，返回 (简短状态标签, 一行中文说明)。"""
+    try:
+        log_text = log_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        log_text = ""
+
+    # 1. 优先识别显式 [RESULT: ...] 标签
+    m_res = re.findall(r"\[RESULT:\s*([A-Z_]+)\s*\|\s*([^\]\n]+)\]", log_text)
+    if m_res:
+        tag, detail = m_res[-1]
+        return tag.strip(), f"{detail.strip()}（耗时 {elapsed_s:.0f}s）"
+
+    low = log_text.lower()
+
+    # 2. 若日志提到 submit / submission_id，可向平台查一次权威 status --json
+    if "submission" in low or "submit" in low or "accepted" in low or "superseded" in low:
+        for tid in task_ids[:3]:
+            if tid in log_text:
+                try:
+                    st = run_goldbach_cli(
+                        ["status", "--problem", problem, "--gap", tid, "--json"],
+                        site=site,
+                        timeout=15,
+                        cwd=WORK_DIR,
+                    )
+                    state = str(st.get("state") or "").lower()
+                    pts = st.get("points")
+                    reason = str(st.get("release_reason") or "")
+                    if state == "accepted":
+                        return "ACCEPTED", f"{tid} 权威核验通过！锁定积分={pts}（耗时 {elapsed_s:.0f}s）"
+                    if state == "released" and reason == "superseded":
+                        return "SUPERSEDED", f"{tid} 已被更早提交抢先通过（耗时 {elapsed_s:.0f}s）"
+                    if state == "rejected":
+                        return "REJECTED", f"{tid} 核验未通过（reason={reason or 'rejected'}，耗时 {elapsed_s:.0f}s）"
+                except Exception:
+                    pass
+
+    # 3. 根据日志内容精准归类
+    summary = _extract_summary_line(log_text)
+    if re.search(r"accepted\s*\(accepted\)|\[leck\]\s*accepted|权威核验（\*{0,2}accepted\*{0,2}）|最终状态.*accepted", low):
+        pts_m = re.search(r"锁定积分[^\d]{0,8}(\d+)|points[_ ]?locked[^\d]{0,8}(\d+)", low)
+        pts_str = f"（+{pts_m.group(1) or pts_m.group(2)} 分）" if pts_m else ""
+        return "ACCEPTED", f"权威核验通过{pts_str}（耗时 {elapsed_s:.0f}s） | {summary}"
+    if "superseded" in low:
+        return "SUPERSEDED", f"已被更早提交抢先通过（耗时 {elapsed_s:.0f}s） | {summary}"
+    if re.search(r"\brejected\b|核验失败|核验未通过", low):
+        return "REJECTED", f"核验未通过（耗时 {elapsed_s:.0f}s） | {summary}"
+    if "task_closed" in low or "409" in low or "已关闭" in log_text:
+        return "CLOSED", f"任务已被抢先关闭 (409 task_closed，耗时 {elapsed_s:.0f}s) | {summary}"
+    if any(k in log_text for k in ("命中红线", "开放猜想", "已跳过", "跳过", "不可做")):
+        return "SKIPPED", f"命中红线/主动跳过（耗时 {elapsed_s:.0f}s） | {summary}"
+    if "no output produced" in low or "permission" in low:
+        return "PERM_DENIED", f"权限/无头执行受阻（exit={rc}，耗时 {elapsed_s:.0f}s） | {summary}"
+    if rc != 0:
+        if "timeout" in low or "timed out" in low or elapsed_s >= 1490:
+            return "TIMEOUT", f"执行超时中止（exit={rc}，耗时 {elapsed_s:.0f}s） | {summary}"
+        return "ERROR", f"异常退出（exit={rc}，耗时 {elapsed_s:.0f}s） | {summary}"
+    if not log_text.strip():
+        return "EMPTY", f"无日志输出（exit={rc}，耗时 {elapsed_s:.0f}s）"
+    return "DONE", f"已完成（exit={rc}，耗时 {elapsed_s:.0f}s） | {summary}"
 
 
 def launch_agy_worker(
@@ -647,6 +740,7 @@ def launch_agy_worker(
 
     def _run() -> None:
         log(f"启动 agy 自动攻关 [{problem}] {lead_id}，日志输出至: {log_file}")
+        t_start = time.monotonic()
         try:
             with log_file.open("w", encoding="utf-8") as fh:
                 proc = subprocess.Popen(
@@ -668,7 +762,14 @@ def launch_agy_worker(
                 )
                 guard.bind_process(proc)
                 rc = proc.wait()
-            log(f"agy 任务 [{problem}] {lead_id} 已结束（exit={rc}），详情见 {log_file}")
+            elapsed_s = time.monotonic() - t_start
+            status_tag, detail = summarize_agy_outcome(
+                problem, task_ids, rc, log_file, site, elapsed_s
+            )
+            log(
+                f"agy 任务结束 [{problem}] {lead_id} | 状态={status_tag} | {detail}\n"
+                f"  日志: {log_file}"
+            )
         except Exception as exc:
             log(f"启动或运行 agy 失败（[{problem}] {lead_id}）: {exc}")
         finally:

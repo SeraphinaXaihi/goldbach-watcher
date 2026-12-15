@@ -2,6 +2,11 @@
 
 ## 更新日志
 
+### v1.4 (2026-12-15)
+- **新增攻关结果自动汇总播报**：`agy` 任务结束后自动计算耗时、解析日志并输出简洁状态标签（`ACCEPTED` / `SUPERSEDED` / `REJECTED` / `CLOSED` / `SKIPPED` / `PERM_DENIED` / `TIMEOUT` / `ERROR` 等）与单行摘要，无需手动翻阅完整日志。
+- **新增权威状态兜底核验**：若日志包含提交记录但未输出显式结果标签，自动调用一次 `status --json` 查询平台权威裁决与锁定积分。
+- **规范化 Agent 结尾输出**：在攻关提示词中新增第 6 条，要求 Agent 在回复末行输出 `[RESULT: ...]` 固定格式汇总。
+
 ### v1.3 (2026-12-15)
 - **扩展研究级与条件归约识别**：合并检索 `plain_statement` 与 `brief` 字段，补充识别 `难度为研究级`、`research-level` 等变体标签。
 - **新增前沿假设与 L 函数比值猜想拦截**：对非条件归约类题目，新增正则匹配 `假设 N` / `Hypothesis N`，并扩展过滤 `Hecke Ratios`、`Zeta Ratios`、`Ratios Conjecture`（合并原 `Bombieri-Lang`、`Vojta` 规则）。
@@ -33,8 +38,9 @@
 - **两级智能过滤（ID 粗筛 + `prepare` 并发预筛）**：
   - **ID 粗筛**：默认过滤历史拆题（`-cut-`）及含 `conjecture`、`-open`、`frontier`、`-research-` 的题号。
   - **`prepare` 并发预筛**：自动检查题目元数据与前置依赖，默认跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未证完、超大算力区间验证、题面含开放猜想、研究级前沿难题（放行条件归约类）以及依赖 `Hypothesis N`、`Hecke/Zeta Ratios`、`Bombieri-Lang`、`Vojta` 等前沿未证假设的题目。
-- **安全可控的 `agy` 联动**：
+- **安全可控的 `agy` 联动与战报播报**：
   - 通过**进程内锁 + 文件锁（绑定 `agy_pid`）**确保同一时刻仅运行一个带 25 分钟超时保护的 `agy --dangerously-skip-permissions -p` 后台攻关任务，退出监控时自动级联清理进程树。
+  - 任务结束后自动解析日志与平台 `status --json`，在监控台直接输出耗时、最终裁决状态与单行摘要。
   - 未安装 `agy`、开启纯提醒模式或并发锁占用中，自动响提示音、复制指令到剪贴板并弹出非阻塞提示框。
 - **内置保密约束**：严禁在核验 `ACCEPTED` 前执行 `git push` 或创建 PR。
 
