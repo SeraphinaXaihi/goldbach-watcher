@@ -394,25 +394,41 @@ def evaluate_gap_prefilter(
                 return False, f"超大算力区间验证(跨度约 {span:.2e}，超出 CI 可行上限)"
 
     if not allow_research:
+        combined_low = f"{plain_low}\n{brief_low}"
         if any(k in plain_low for k in ("猜想", "conjecture", "open problem", "未解决")):
             return False, "题面含开放猜想"
+        is_conditional_reduction = any(
+            k in combined_low for k in ("条件归约", "conditional reduction")
+        )
         is_research_tagged = any(
-            k in plain_low
+            k in combined_low
             for k in (
                 "【难度：研究级】",
                 "【难度：研究】",
+                "难度为研究级",
                 "difficulty: research-level",
                 "difficulty: research]",
+                "research-level",
                 "研究级",
             )
         )
-        is_conditional_reduction = any(
-            k in plain_low for k in ("条件归约", "conditional reduction")
-        )
         if is_research_tagged and not is_conditional_reduction:
             return False, "标注为研究级前沿难题"
-        if any(k in brief_low for k in ("bombieri–lang", "bombieri-lang", "vojta")):
-            return False, "依赖未形式化前沿猜想(Bombieri-Lang/Vojta)"
+        if not is_conditional_reduction and (
+            re.search(r"(?:假设\s*\d|hypothesis\s+\d)", combined_low)
+            or any(
+                k in combined_low
+                for k in (
+                    "hecke ratios",
+                    "zeta ratios",
+                    "ratios conjecture",
+                    "bombieri–lang",
+                    "bombieri-lang",
+                    "vojta",
+                )
+            )
+        ):
+            return False, "前沿未证假设/L函数比值猜想"
 
     return True, "通过预筛"
 
