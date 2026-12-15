@@ -4,3 +4,4 @@ watch_tasks_logs/
 goldbach-work/
 goldbach-proofs-cli/
 __pycache__/
+goldbach-worktrees/

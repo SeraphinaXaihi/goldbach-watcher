@@ -2,6 +2,13 @@
 
 ## 更新日志
 
+### v1.5 (2026-12-16)
+- **新增多槽位并行攻关模式**：新增 `--parallel` 与 `--max-parallel`（默认 `2`）参数；升级并发锁为多槽位管理器，按空闲槽位并发分发新题，超出并行上限的余题自动复制到剪贴板提醒，按 `Ctrl + C` 退出时级联清理全部并行 `agy` 进程树。
+- **独立 `git worktree` 隔离与 Mathlib 缓存共享**：并行模式下为每个槽位自动在 `goldbach-worktrees/slot-<编号>` 创建独立工作区，并通过目录联接（Windows Junction）共享主仓库预编译好的 `lean/.lake/packages`，避免分支冲突且免去重复编译。
+- **并行防抢租约约束**：并行模式下若同研究台 `report` 返回 `409 already_reporting`，明确禁止使用 `--replace` 顶掉队友租约，直接跳过报备并在各自独立工作区照常完成证明与 `submit` 保密直传。
+- **实时流式日志解析落盘**：调用 `agy` 时启用 `--output-format stream-json`，逐行解析会话初始化、工具调用步骤（含耗时与参数摘要）、Agent 正文与流式统计并即时 flush 落盘，同时在战报提取时自动过滤流式元信息行。
+- **新增两类前沿大定理拦截**：在 `prepare` 预筛中新增跳过无前置拆解的前沿预印本核心主定理（如 `openai/math` 预印本且基础分 >= 45），以及无条件 Chowla / 特征和指数消去类前沿定理。
+
 ### v1.4 (2026-12-15)
 - **新增攻关结果自动汇总播报**：`agy` 任务结束后自动计算耗时、解析日志并输出简洁状态标签（`ACCEPTED` / `SUPERSEDED` / `REJECTED` / `CLOSED` / `SKIPPED` / `PERM_DENIED` / `TIMEOUT` / `ERROR` 等）与单行摘要，无需手动翻阅完整日志。
 - **新增权威状态兜底核验**：若日志包含提交记录但未输出显式结果标签，自动调用一次 `status --json` 查询平台权威裁决与锁定积分。
@@ -13,7 +20,7 @@
 
 ### v1.2 (2026-12-14)
 - **新增前置依赖预筛**：在 `catalogue` 模式下自动核对 `depends_on` 与已证列表，跳过前置引理尚未证完的题目。
-- **新增超大算力验证拦截**：自动识别并跳过超出 Lean 4 / CI 可行上限的超大区间二元哥德巴赫验证题（如跨度 $> 10^{12}$ 或数值 $> 10^{13}$）。
+- **新增超大算力验证拦截**：自动识别并跳过超出 Lean 4 / CI 可行上限的超大区间二元哥德巴赫验证题（如跨度 > 10^12 或数值 > 10^13）。
 - **扩展前沿猜想过滤**：新增拦截依赖 `Vojta` 猜想的题目。
 - **进程树管理与超时保护**：为 `agy` 攻关任务增加 `--print-timeout 25m` 超时限制；锁文件绑定子进程 PID，按 `Ctrl + C` 退出监控时自动级联终止关联的 `agy` 进程树。
 - **强化攻关提示词**：明确要求 Agent 先做 15 分钟可行性红线快检再执行 `report`，并优先使用精简 Mathlib 子模块导入加速编译。
@@ -37,11 +44,11 @@
   - `tasks`：调用 `tasks --compact`，按积分上限、并发度与题面长度优先排序筛选。
 - **两级智能过滤（ID 粗筛 + `prepare` 并发预筛）**：
   - **ID 粗筛**：默认过滤历史拆题（`-cut-`）及含 `conjecture`、`-open`、`frontier`、`-research-` 的题号。
-  - **`prepare` 并发预筛**：自动检查题目元数据与前置依赖，默认跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未证完、超大算力区间验证、题面含开放猜想、研究级前沿难题（放行条件归约类）以及依赖 `Hypothesis N`、`Hecke/Zeta Ratios`、`Bombieri-Lang`、`Vojta` 等前沿未证假设的题目。
-- **安全可控的 `agy` 联动与战报播报**：
-  - 通过**进程内锁 + 文件锁（绑定 `agy_pid`）**确保同一时刻仅运行一个带 25 分钟超时保护的 `agy --dangerously-skip-permissions -p` 后台攻关任务，退出监控时自动级联清理进程树。
-  - 任务结束后自动解析日志与平台 `status --json`，在监控台直接输出耗时、最终裁决状态与单行摘要。
-  - 未安装 `agy`、开启纯提醒模式或并发锁占用中，自动响提示音、复制指令到剪贴板并弹出非阻塞提示框。
+  - **`prepare` 并发预筛**：自动检查题目元数据与前置依赖，默认跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未证完、超大算力区间验证、题面含开放猜想、研究级前沿难题（放行条件归约类）、依赖 `Hypothesis N` / `Hecke & Zeta Ratios` / `Bombieri-Lang` / `Vojta` 的题目、无前置拆解的前沿预印本主定理，以及无条件 Chowla / 特征和指数消去定理。
+- **安全可控的 `agy` 联动（支持多槽位并行、实时日志与战报播报）**：
+  - 默认单任务运行；显式开启 `--parallel` 后通过**多槽位锁 + 独立 `git worktree` + Mathlib 目录联接共享**安全并行攻关，所有任务均带 25 分钟超时保护，退出监控时自动级联清理全部进程树。
+  - 基于 `--output-format stream-json` 实时解析步骤、耗时与正文并即时落盘；任务结束后自动结合日志与平台 `status --json` 在监控台输出最终裁决与单行摘要。
+  - 未安装 `agy`、开启纯提醒模式或并发槽位已满时，自动响提示音、复制指令到剪贴板并弹出非阻塞提示框。
 - **内置保密约束**：严禁在核验 `ACCEPTED` 前执行 `git push` 或创建 PR。
 
 ## 快速开始
@@ -49,8 +56,11 @@
 确保 `watch_tasks.py` 与 `goldbach-proofs-cli/`、`goldbach-work/` 位于同一父目录下，然后运行：
 
 ```powershell
-# 默认模式：每 60 秒并发扫描全部 11 个研究台并启用全套自动预筛
+# 默认模式：每 60 秒并发扫描全部 11 个研究台，单任务自动攻关
 python watch_tasks.py
+
+# 开启并行攻关模式（默认最多 2 个独立 worktree 并行，可按需调整上限）
+python watch_tasks.py --parallel --max-parallel 3
 
 # 仅初始化基线（跑一轮后退出）
 python watch_tasks.py --once
@@ -71,6 +81,8 @@ python watch_tasks.py --no-prefilter
 | `--mode` | `catalogue` | 监控模式：`catalogue`（缓存清单增量）或 `tasks`（实时任务列表） |
 | `--interval` | `60` | 轮询间隔（秒），最低强制为 `60` |
 | `--workers` | `6` | 并发拉取研究台及执行预筛的线程数 |
+| `--parallel` | `False` | 显式开启多 `agy` 并行攻关模式（自动创建独立 `git worktree`） |
+| `--max-parallel` | `2` | 开启 `--parallel` 时最多同时运行的 `agy` 数量（建议 `2~4`） |
 | `--no-prefilter` | `False` | 禁用新增题的 `prepare` 自动预筛（恢复全量通知） |
 | `--allow-research` | `False` | 预筛时放行标注为研究级/前沿难题的题目 |
 | `--allow-target` | `False` | 预筛时放行 `role=target` 的终极总目标 |
