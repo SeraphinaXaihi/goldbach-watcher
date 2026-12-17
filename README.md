@@ -2,6 +2,11 @@
 
 ## 更新日志
 
+### v1.6 (2026-12-17)
+- **实时元数据补拉与前置早筛**：在 `catalogue` 模式发现新候选时，自动补拉一次 `tasks --compact` 获取动态积分、`readiness`、`hard_flag` 等实时元数据，在调用 `prepare` 前提前跳过超难题、开放挑战题、终极总目标及 `readiness=deps_incomplete`（前置依赖未就绪）的题目。
+- **积分上限全局生效与优先级排序**：`--max-points` 默认值调整为 `450` 且对 `catalogue` / `tasks` 双模式同时生效；通过预筛的候选引理按“低分、低待核验、低并发、短题面”自动排序优先攻关。
+- **新增两类无前置依赖深坑拦截**：针对无前置依赖（无 `depends_on` 且无 `assumptions`）的非条件归约题，新增拦截官方说明明确标注超出 Mathlib 范围的题目，以及涉及平方根消去、Adolphson–Sperber、Denef–Loeser、Weil II、`l-adic` / 平展上同调的深层指数和与上同调定理。
+
 ### v1.5 (2026-12-16)
 - **新增多槽位并行攻关模式**：新增 `--parallel` 与 `--max-parallel`（默认 `2`）参数；升级并发锁为多槽位管理器，按空闲槽位并发分发新题，超出并行上限的余题自动复制到剪贴板提醒，按 `Ctrl + C` 退出时级联清理全部并行 `agy` 进程树。
 - **独立 `git worktree` 隔离与 Mathlib 缓存共享**：并行模式下为每个槽位自动在 `goldbach-worktrees/slot-<编号>` 创建独立工作区，并通过目录联接（Windows Junction）共享主仓库预编译好的 `lean/.lake/packages`，避免分支冲突且免去重复编译。
@@ -40,11 +45,11 @@
 - **零外部依赖**：仅使用 Python 标准库（Win32 剪贴板、弹窗与提示音均通过 `ctypes` / `winsound` 原生实现）。
 - **多研究台并发轮询**：默认每 60 秒通过线程池并发扫描全部 11 个有效研究台（`goldbach`、`erdos`、`odd-perfect`、`quadratic-primes`、`legendre`、`twin-primes`、`planar-jacobian`、`no-three-in-line`、`log-rank`、`joshi-abc`、`tfc`），并按研究台独立维护已见题号基线（`.watch_tasks_seen.json`）。
 - **双监控模式**：
-  - `catalogue`（默认，官方推荐）：调用 `catalogue-status`，复用本地清单缓存，完整捕获所有新发布的低分基础题。
+  - `catalogue`（默认，官方推荐）：调用 `catalogue-status`，复用本地清单缓存，完整捕获所有新发布的低分基础题，并在发现新题时补拉实时元数据与积分。
   - `tasks`：调用 `tasks --compact`，按积分上限、并发度与题面长度优先排序筛选。
-- **两级智能过滤（ID 粗筛 + `prepare` 并发预筛）**：
+- **多级智能过滤与排序（ID 粗筛 + 实时元数据早筛 + `prepare` 并发预筛）**：
   - **ID 粗筛**：默认过滤历史拆题（`-cut-`）及含 `conjecture`、`-open`、`frontier`、`-research-` 的题号。
-  - **`prepare` 并发预筛**：自动检查题目元数据与前置依赖，默认跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未证完、超大算力区间验证、题面含开放猜想、研究级前沿难题（放行条件归约类）、依赖 `Hypothesis N` / `Hecke & Zeta Ratios` / `Bombieri-Lang` / `Vojta` 的题目、无前置拆解的前沿预印本主定理，以及无条件 Chowla / 特征和指数消去定理。
+  - **实时元数据与 `prepare` 并发预筛**：自动检查实时积分上限（默认 `450`）、`readiness`、前置依赖与题目元数据，默认跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未证完/未就绪、超大算力区间验证、题面含开放猜想、研究级前沿难题（放行条件归约类）、依赖 `Hypothesis N` / `Hecke & Zeta Ratios` / `Bombieri-Lang` / `Vojta` 的题目、无前置拆解的前沿预印本主定理、明确超出 Mathlib 范围的理论题、深层指数和/`l-adic` 平展上同调定理，以及无条件 Chowla / 特征和指数消去定理；通过后按低分、低并发、短题面优先排序。
 - **安全可控的 `agy` 联动（支持多槽位并行、实时日志与战报播报）**：
   - 默认单任务运行；显式开启 `--parallel` 后通过**多槽位锁 + 独立 `git worktree` + Mathlib 目录联接共享**安全并行攻关，所有任务均带 25 分钟超时保护，退出监控时自动级联清理全部进程树。
   - 基于 `--output-format stream-json` 实时解析步骤、耗时与正文并即时落盘；任务结束后自动结合日志与平台 `status --json` 在监控台输出最终裁决与单行摘要。
@@ -80,11 +85,12 @@ python watch_tasks.py --no-prefilter
 | `--problems` | 全部 11 个研究台 | 逗号分隔的研究台列表 |
 | `--mode` | `catalogue` | 监控模式：`catalogue`（缓存清单增量）或 `tasks`（实时任务列表） |
 | `--interval` | `60` | 轮询间隔（秒），最低强制为 `60` |
+| `--max-points` | `450` | 筛选候选的实时积分上限（`catalogue` / `tasks` 均生效） |
 | `--workers` | `6` | 并发拉取研究台及执行预筛的线程数 |
 | `--parallel` | `False` | 显式开启多 `agy` 并行攻关模式（自动创建独立 `git worktree`） |
 | `--max-parallel` | `2` | 开启 `--parallel` 时最多同时运行的 `agy` 数量（建议 `2~4`） |
 | `--no-prefilter` | `False` | 禁用新增题的 `prepare` 自动预筛（恢复全量通知） |
-| `--allow-research` | `False` | 预筛时放行标注为研究级/前沿难题的题目 |
+| `--allow-research` | `False` | 预筛时放行标注为研究级/前沿难题的题目（及超过 `--max-points` 的高分题） |
 | `--allow-target` | `False` | 预筛时放行 `role=target` 的终极总目标 |
 | `--include-conjectures` | `False` | 不过滤 ID 中含 `conjecture` / `open` / `frontier` 的题目 |
 | `--notify-only` | `False` | 即使检测到 `agy`，也仅复制剪贴板并弹窗提醒 |

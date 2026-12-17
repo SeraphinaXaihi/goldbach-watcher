@@ -511,8 +511,10 @@ def evaluate_gap_prefilter(
     proved_ids: set[str] | None = None,
     allow_research: bool = False,
     allow_target: bool = False,
+    max_points: int | None = None,
+    live_points: int | None = None,
 ) -> tuple[bool, str]:
-    """根据 prepare 返回的 gap 元数据判断是否值得唤醒通知 / agy。"""
+    """根据 prepare 返回的 gap 元数据与实时积分判断是否值得唤醒通知 / agy。"""
     if gap.get("hard_flag"):
         return False, "已标记超难题(hard_flag)"
     if gap.get("challenge_only"):
@@ -522,8 +524,24 @@ def evaluate_gap_prefilter(
     if not allow_target and role == "target":
         return False, "终极总目标(role=target)"
 
+    pts_base = gap.get("points_base")
+    effective_pts = (
+        live_points
+        if isinstance(live_points, int)
+        else (pts_base if isinstance(pts_base, int) else None)
+    )
+    if (
+        not allow_research
+        and isinstance(max_points, int)
+        and isinstance(effective_pts, int)
+        and effective_pts > max_points
+    ):
+        return False, f"高分研究/开放题(points={effective_pts} > 上限 {max_points})"
+
     # 若前置依赖中存在尚未证完的题目，说明当前尚不具备直接装配条件
     deps = gap.get("depends_on") or []
+    assumptions = gap.get("assumptions") or []
+    has_no_deps = (not deps) and (not assumptions)
     if proved_ids is not None and isinstance(deps, list) and deps:
         unproved = [str(d) for d in deps if str(d) not in proved_ids]
         if unproved:
@@ -548,8 +566,7 @@ def evaluate_gap_prefilter(
     stmt_low = stmt.lower()
     tid_low = str(gap.get("id") or "").lower()
     source_low = str(gap.get("source") or "").lower()
-    pts_base = gap.get("points_base")
-    pts_num = pts_base if isinstance(pts_base, int) else 0
+    pts_num = effective_pts if isinstance(effective_pts, int) else 0
 
     # 拦截超出 Lean 4 / CI 物理算力上限的超大区间二元哥德巴赫验证题
     # （例如 [6.25e11, 4e18] 内全部偶数写成两素数之和）
@@ -611,6 +628,42 @@ def evaluate_gap_prefilter(
             )
         ):
             return False, f"前沿预印本主定理(pts={pts_num}，无前置拆解)"
+        # 拦截无前置依赖时官方 brief 明确自承“超出 Mathlib”的深层理论题
+        if has_no_deps and not is_conditional_reduction and any(
+            k in combined_low
+            for k in (
+                "超出 mathlib",
+                "超出mathlib",
+                "beyond mathlib",
+                "outside mathlib",
+                "not in mathlib",
+                "missing from mathlib",
+                "尚无 mathlib",
+                "mathlib 中尚未",
+                "mathlib尚未",
+            )
+        ):
+            return False, "官方说明明确标注超出Mathlib理论范围"
+        # 拦截无前置拆解的深层 l-adic 上同调 / 平方根指数和消去定理
+        if has_no_deps and not is_conditional_reduction and any(
+            k in combined_low
+            for k in (
+                "平方根消去",
+                "square-root cancellation",
+                "sqrt cancellation",
+                "adolphson–sperber",
+                "adolphson-sperber",
+                "denef–loeser",
+                "denef-loeser",
+                "weil ii",
+                "ℓ-adic",
+                "l-adic",
+                "étale cohomology",
+                "etale cohomology",
+                "平展上同调",
+            )
+        ):
+            return False, "无前置拆解的深层指数和/上同调定理"
         # 拦截无条件 Chowla / 特征和指数消去类前沿大定理（含"前两问初等+第三问无条件消去"打包题）
         if not is_conditional_reduction and (
             "chowla" in tid_low
@@ -646,6 +699,8 @@ def prefilter_candidate(
     proved_ids: set[str] | None = None,
     allow_research: bool = False,
     allow_target: bool = False,
+    max_points: int | None = None,
+    live_points: int | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """对单道新题调用 prepare 并执行规则预筛。"""
     try:
@@ -669,8 +724,30 @@ def prefilter_candidate(
         proved_ids=proved_ids,
         allow_research=allow_research,
         allow_target=allow_target,
+        max_points=max_points,
+        live_points=live_points,
     )
     return ok, reason, gap
+
+
+def fetch_live_tasks_meta(problem: str, site: str, limit: int = 100) -> dict[str, dict[str, Any]]:
+    """在发现新候选时补拉一次 tasks --compact，以获取动态积分、readiness、hard_flag 等实时元数据。"""
+    try:
+        data = run_goldbach_cli(
+            ["tasks", "--problem", problem, "--compact", "--limit", str(limit)],
+            site=site,
+            timeout=20,
+            cwd=WORK_DIR,
+        )
+    except Exception as exc:
+        log(f"提示：[{problem}] 补拉实时 tasks 元数据失败（将仅按 prepare 预筛）: {exc}")
+        return {}
+    tasks = data.get("tasks") or []
+    return {
+        str(t["id"]): t
+        for t in tasks
+        if isinstance(t, dict) and t.get("id")
+    }
 
 
 def prefilter_candidates_batch(
@@ -680,13 +757,58 @@ def prefilter_candidates_batch(
     proved_ids: set[str] | None = None,
     max_checks: int = 20,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
-    """并发对新发现的候选列表运行 prepare 预筛，返回 (通过列表, 被跳过列表[(id, reason)])。"""
+    """并发对新发现的候选列表运行实时积分校验 + prepare 预筛，返回 (通过列表, 被跳过列表[(id, reason)])。"""
     if args.no_prefilter or not candidates:
         return candidates, []
 
-    to_check = candidates[:max_checks]
-    passed_map: dict[str, dict[str, Any]] = {}
+    raw_batch = candidates[:max_checks]
+    live_meta: dict[str, dict[str, Any]] = {}
+    if any(c.get("points") is None for c in raw_batch):
+        live_meta = fetch_live_tasks_meta(problem, args.site, limit=max(100, args.limit))
+
+    to_check: list[dict[str, Any]] = []
     skipped: list[tuple[str, str]] = []
+    for c in raw_batch:
+        tid = c["id"]
+        merged = dict(c)
+        lm = live_meta.get(tid)
+        if lm:
+            if merged.get("points") is None and isinstance(lm.get("points"), int):
+                merged["points"] = lm["points"]
+            if merged.get("reported_users") is None:
+                merged["reported_users"] = lm.get("reported_users")
+            if merged.get("pending_verifications") is None:
+                merged["pending_verifications"] = lm.get("pending_verifications")
+            if merged.get("statement_chars") is None:
+                merged["statement_chars"] = lm.get("statement_chars")
+            if lm.get("hard_flag"):
+                skipped.append((tid, "已标记超难题(hard_flag)"))
+                continue
+            if lm.get("challenge_only"):
+                skipped.append((tid, "开放挑战题(challenge_only)"))
+                continue
+            lm_role = str(lm.get("role") or "").strip().lower()
+            if not args.allow_target and lm_role == "target":
+                skipped.append((tid, "终极总目标(role=target)"))
+                continue
+            if str(lm.get("readiness") or "").strip().lower() == "deps_incomplete":
+                skipped.append((tid, "前置依赖未就绪(readiness=deps_incomplete)"))
+                continue
+        live_pts = merged.get("points")
+        if (
+            not args.allow_research
+            and isinstance(live_pts, int)
+            and live_pts > args.max_points
+        ):
+            skipped.append((tid, f"高分研究/开放题(points={live_pts} > 上限 {args.max_points})"))
+            continue
+        to_check.append(merged)
+
+    if not to_check:
+        skipped.sort(key=lambda x: x[0])
+        return [], skipped
+
+    passed_map: dict[str, dict[str, Any]] = {}
     max_workers = max(1, min(args.workers, len(to_check)))
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -699,6 +821,8 @@ def prefilter_candidates_batch(
                 proved_ids=proved_ids,
                 allow_research=args.allow_research,
                 allow_target=args.allow_target,
+                max_points=args.max_points,
+                live_points=c.get("points") if isinstance(c.get("points"), int) else None,
             ): c
             for c in to_check
         }
@@ -724,6 +848,14 @@ def prefilter_candidates_batch(
             passed_map[tid] = enriched
 
     passed = [passed_map[c["id"]] for c in to_check if c["id"] in passed_map]
+    passed.sort(
+        key=lambda x: (
+            x.get("points") if isinstance(x.get("points"), int) else 999999,
+            x.get("pending_verifications") or 0,
+            x.get("reported_users") or 0,
+            x.get("statement_chars") or 999999,
+        )
+    )
     skipped.sort(key=lambda x: x[0])
     return passed, skipped
 
@@ -1197,7 +1329,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--limit", type=int, default=100, help="tasks 模式下的 --limit 参数，默认 100")
     parser.add_argument("--interval", type=int, default=60, help="轮询间隔（秒），默认 60")
-    parser.add_argument("--max-points", type=int, default=500, help="tasks 模式下筛选候选的积分上限，默认 500")
+    parser.add_argument("--max-points", type=int, default=450, help="筛选候选的实时积分上限（catalogue/tasks 均生效），默认 450")
     parser.add_argument("--workers", type=int, default=6, help="并发拉取研究台的线程数，默认 6")
     parser.add_argument(
         "--parallel",
