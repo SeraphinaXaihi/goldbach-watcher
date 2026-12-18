@@ -40,6 +40,7 @@ except ImportError:  # 非 Windows 兜底
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CLI_SCRIPT = SCRIPT_DIR / "goldbach-proofs-cli" / "goldbach_cli.py"
+FAST_CHECK_SCRIPT = SCRIPT_DIR / "fast_check.py"
 WORK_DIR = SCRIPT_DIR / "goldbach-work"
 WORKTREES_DIR = SCRIPT_DIR / "goldbach-worktrees"
 STATE_FILE = SCRIPT_DIR / ".watch_tasks_seen.json"
@@ -48,6 +49,10 @@ LOG_DIR = SCRIPT_DIR / "watch_tasks_logs"
 DEFAULT_SITE = "https://www.goldbach.tech"
 
 _GIT_WORKTREE_LOCK = threading.Lock()
+_GIT_PREWARM_STATE_LOCK = threading.Lock()
+_LAST_GIT_FETCH_TS: float = 0.0
+_LAST_ORIGIN_MAIN_SHA: str = ""
+_GIT_PREWARM_RUNNING: bool = False
 
 DEFAULT_PROBLEMS = (
     "goldbach",
@@ -356,6 +361,40 @@ class AgyConcurrencyGuard:
             return max(0, self._max_slots - len(external) - len(self._slots))
 
 
+def mask_windows_case_collisions(repo_dir: Path) -> int:
+    """Windows NTFS 下屏蔽上游大小写冲突文件（如 DataPhi*/Dataphi*），防止 submit 误报脏工作区。"""
+    if os.name != "nt" or not (repo_dir / ".git").exists():
+        return 0
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "ls-files"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        if proc.returncode != 0:
+            return 0
+        groups: dict[str, list[str]] = {}
+        for rel in proc.stdout.splitlines():
+            rel = rel.strip()
+            if not rel:
+                continue
+            groups.setdefault(rel.casefold(), []).append(rel)
+        colliding = [p for paths in groups.values() if len(paths) > 1 for p in paths]
+        if not colliding:
+            return 0
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "update-index", "--assume-unchanged", "--", *colliding],
+            capture_output=True,
+            timeout=20,
+        )
+        return len(colliding)
+    except Exception:
+        return 0
+
+
 def _ensure_lake_packages_junction(slot_dir: Path) -> None:
     """将主仓库预编译好的 Mathlib .lake/packages 缓存通过目录联接共享给独立 worktree。"""
     src_packages = WORK_DIR / "lean" / ".lake" / "packages"
@@ -381,22 +420,129 @@ def _ensure_lake_packages_junction(slot_dir: Path) -> None:
         os.symlink(src_packages, dst_packages, target_is_directory=True)
 
 
-def prepare_slot_worktree(slot_idx: int) -> Path:
-    """为并行槽位准备独立的 git worktree（基线同步至 origin/main 且共享只读 Mathlib 缓存）。"""
-    slot_dir = WORKTREES_DIR / f"slot-{slot_idx}"
-    with _GIT_WORKTREE_LOCK:
-        WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
-        # 尽力同步最新 origin/main（网络偶发失败时回退使用本地现有 origin/main）
-        fetch_proc = subprocess.run(
-            ["git", "-C", str(WORK_DIR), "fetch", "origin"],
+def _git_short_rev(repo_dir: Path, rev: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short", rev],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def prewarm_git_origin(
+    *,
+    min_age_seconds: float = 0.0,
+    nonblocking: bool = False,
+    log_unchanged: bool = False,
+) -> bool:
+    """使用轻量级 `git fetch --no-tags origin main` 预热主仓库 origin/main（不触碰工作区和当前分支）。"""
+    global _LAST_GIT_FETCH_TS, _LAST_ORIGIN_MAIN_SHA
+    if not (WORK_DIR / ".git").exists():
+        return False
+    now_mono = time.monotonic()
+    if min_age_seconds > 0 and _LAST_GIT_FETCH_TS > 0 and (now_mono - _LAST_GIT_FETCH_TS) < min_age_seconds:
+        return True
+
+    acquired = _GIT_WORKTREE_LOCK.acquire(blocking=not nonblocking)
+    if not acquired:
+        return False
+    try:
+        now_mono = time.monotonic()
+        if min_age_seconds > 0 and _LAST_GIT_FETCH_TS > 0 and (now_mono - _LAST_GIT_FETCH_TS) < min_age_seconds:
+            return True
+        old_sha = _git_short_rev(WORK_DIR, "origin/main")
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            ["git", "-C", str(WORK_DIR), "fetch", "--no-tags", "origin", "main"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=45,
         )
-        if fetch_proc.returncode != 0:
-            log(f"警告：槽位 #{slot_idx} git fetch origin 失败，将使用本地现有 origin/main")
+        cost = time.monotonic() - t0
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip().splitlines()[:1]
+            log(f"[Git预热] fetch origin main 失败（耗时 {cost:.1f}s）: {err[0] if err else 'unknown error'}")
+            return False
+        new_sha = _git_short_rev(WORK_DIR, "origin/main")
+        first_run = _LAST_GIT_FETCH_TS == 0.0
+        _LAST_GIT_FETCH_TS = time.monotonic()
+        if new_sha:
+            _LAST_ORIGIN_MAIN_SHA = new_sha
+        if new_sha and old_sha and new_sha != old_sha:
+            log(f"[Git预热] origin/main 已更新: {old_sha} -> {new_sha}（耗时 {cost:.1f}s）")
+        elif first_run or log_unchanged:
+            log(f"[Git预热] origin/main 已就绪: {new_sha or 'unknown'}（耗时 {cost:.1f}s）")
+        return True
+    except Exception as exc:
+        log(f"[Git预热] 异常（忽略并在下轮重试）: {exc}")
+        return False
+    finally:
+        _GIT_WORKTREE_LOCK.release()
+
+
+def trigger_git_prewarm_async(min_age_seconds: float) -> None:
+    """在后台守护线程异步执行 Git 预热，不阻塞 60 秒轮询与新题抢跑。"""
+    global _GIT_PREWARM_RUNNING
+    if min_age_seconds <= 0:
+        return
+    with _GIT_PREWARM_STATE_LOCK:
+        if _GIT_PREWARM_RUNNING:
+            return
+        if _LAST_GIT_FETCH_TS > 0 and (time.monotonic() - _LAST_GIT_FETCH_TS) < min_age_seconds:
+            return
+        _GIT_PREWARM_RUNNING = True
+
+    def _worker() -> None:
+        global _GIT_PREWARM_RUNNING
+        try:
+            prewarm_git_origin(min_age_seconds=min_age_seconds, nonblocking=True)
+        finally:
+            with _GIT_PREWARM_STATE_LOCK:
+                _GIT_PREWARM_RUNNING = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def get_git_prewarm_hint() -> str:
+    """生成给 agy 的 origin/main 预热新鲜度提示。"""
+    if _LAST_GIT_FETCH_TS <= 0:
+        return "如需同步请仅用 git fetch --no-tags origin main"
+    age = max(0, int(time.monotonic() - _LAST_GIT_FETCH_TS))
+    sha_part = f" {_LAST_ORIGIN_MAIN_SHA}" if _LAST_ORIGIN_MAIN_SHA else ""
+    return f"已于 {age}s 前后台预热至{sha_part}，可直接切分支无需重复全量 git fetch origin"
+
+
+def prepare_slot_worktree(slot_idx: int) -> Path:
+    """为并行槽位准备独立的 git worktree（基线同步至 origin/main 且共享只读 Mathlib 缓存）。"""
+    global _LAST_GIT_FETCH_TS, _LAST_ORIGIN_MAIN_SHA
+    slot_dir = WORKTREES_DIR / f"slot-{slot_idx}"
+    with _GIT_WORKTREE_LOCK:
+        WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+        # 若后台预热已于 120s 内完成则直接复用，否则仅轻量拉取 origin main
+        if _LAST_GIT_FETCH_TS <= 0 or (time.monotonic() - _LAST_GIT_FETCH_TS) > 120:
+            fetch_proc = subprocess.run(
+                ["git", "-C", str(WORK_DIR), "fetch", "--no-tags", "origin", "main"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+            )
+            if fetch_proc.returncode == 0:
+                _LAST_GIT_FETCH_TS = time.monotonic()
+                sha = _git_short_rev(WORK_DIR, "origin/main")
+                if sha:
+                    _LAST_ORIGIN_MAIN_SHA = sha
+            else:
+                log(f"警告：槽位 #{slot_idx} git fetch origin main 失败，将使用本地现有 origin/main")
 
         git_marker = slot_dir / ".git"
         if not git_marker.exists():
@@ -440,6 +586,7 @@ def prepare_slot_worktree(slot_idx: int) -> Path:
                 timeout=30,
             )
         _ensure_lake_packages_junction(slot_dir)
+        mask_windows_case_collisions(slot_dir)
     return slot_dir
 
 
@@ -970,7 +1117,13 @@ def build_attack_prompt(
         f"   - 依赖的前置引理尚未在 origin/main 备齐且难以在 15 分钟内独立自证。\n"
         f"2. 只有确认该题具备 15 分钟内清晰可行的 Lean 4 证明路径后，才运行 report <ID> --problem {problem} 获取 lease_id，"
         f"并在实际研究进程存活期间每 60 秒运行 renew-report LEASE_ID --problem {problem}；{parallel_report_note}\n"
-        f"3. 在当前目录 {work_dir} 中从最新 origin/main 切出专用分支，优先使用精简 Mathlib 子模块导入加速编译，编写无 sorry、无新增公理且通过本地静态守卫与 lake build 编译的 Lean 4 证明并 git commit；\n"
+        f"3. 在当前目录 {work_dir} 中直接从 origin/main（{get_git_prewarm_hint()}）切出专用分支"
+        f"（仅当缺少所需前置依赖文件时再执行轻量 `git fetch --no-tags origin main`，严禁执行耗时的全量 `git fetch origin`），"
+        f"编写无 sorry、无新增公理的 Lean 4 证明并优先使用精简 Mathlib 子模块导入加速编译"
+        f"（常用速查：Finset 基数/并集/幂集/区间/求和用 `Mathlib.Data.Finset.Card`、`Mathlib.Data.Finset.Union`、`Mathlib.Data.Finset.Powerset`、`Mathlib.Data.Finset.Range`、`Mathlib.Algebra.BigOperators.Group.Finset.Basic`；"
+        f"数论分解/算术函数/模算术用 `Mathlib.Data.Nat.Factorization.Basic`、`Mathlib.NumberTheory.ArithmeticFunction.Misc`、`Mathlib.Data.ZMod.Basic`；"
+        f"线性/多项式策略用 `Mathlib.Tactic.Linarith`、`Mathlib.Tactic.Ring`；非必要勿 `import Mathlib`）；\n"
+        f"   【极速单次校验】请直接使用 `python {FAST_CHECK_SCRIPT} <证明文件绝对路径>` 一步完成官方静态守卫 + 直调 `lean.exe` 内核类型检查 + `#print axioms` 审计（约 3~12 秒，且 `submit` 不依赖本地 `.olean`，**无需再单独运行耗时的 `lake build` 或第二次 `lake env lean`**）；通过看到 `FAST_CHECK_OK` 后立刻只 `git add` 该证明文件并 `git commit`；\n"
         f"4. 使用 submit --problem {problem} --gap <ID> --model gemini-4-neon --harness antigravity --harness-version unknown 保密直传，"
         f"随后在同一提交运行 status --problem {problem} --gap <ID> --wait 查看权威核验裁决；\n"
         f"5. 严禁在核验 ACCEPTED 前执行 git push 到公开分支或创建 PR！\n"
@@ -1342,6 +1495,12 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="开启 --parallel 时最多同时运行的 agy 数量（默认 2，建议 2~4）",
     )
+    parser.add_argument(
+        "--prewarm-interval",
+        type=int,
+        default=180,
+        help="后台自动执行轻量 `git fetch --no-tags origin main` 预热的间隔（秒，默认 180；设为 0 关闭）",
+    )
     parser.add_argument("--site", default=DEFAULT_SITE, help=f"研究台 URL，默认 {DEFAULT_SITE}")
     parser.add_argument("--include-conjectures", action="store_true", help="不过滤 ID 中含 conjecture/open/frontier 的题目")
     parser.add_argument("--no-prefilter", action="store_true", help="禁用新增题的 prepare 自动预筛（恢复全量通知）")
@@ -1402,13 +1561,21 @@ def main() -> int:
         log("提示：检测到 --max-parallel 但未传 --parallel，当前仍保持默认单 agy 模式（如需并行请同时加上 --parallel）。")
     effective_slots = args.max_parallel if args.parallel else 1
     parallel_desc = f"开启(最多 {effective_slots} 个，独立 worktree)" if args.parallel else "关闭(默认单任务)"
+    prewarm_desc = f"每 {args.prewarm_interval}s" if args.prewarm_interval > 0 else "关闭"
     log(
         f"监控启动 | problems={len(problems)} ({','.join(problems)}) | mode={args.mode} | "
-        f"interval={args.interval}s | parallel={parallel_desc} | site={args.site} | "
+        f"interval={args.interval}s | max_points={args.max_points} | prewarm={prewarm_desc} | "
+        f"parallel={parallel_desc} | site={args.site} | "
         f"agy={'已找到: ' + agy_bin if agy_bin else '未安装（降级为剪贴板+弹窗）'}"
     )
     guard = AgyConcurrencyGuard(LOCK_FILE, max_slots=effective_slots)
     seen_by_problem = load_seen_state(STATE_FILE)
+    if (WORK_DIR / ".git").exists():
+        masked = mask_windows_case_collisions(WORK_DIR)
+        if masked:
+            log(f"[Windows兼容] 已在主仓库屏蔽 {masked} 个大小写冲突路径，避免 submit 误报脏工作区。")
+    if not args.once and args.prewarm_interval > 0:
+        trigger_git_prewarm_async(min_age_seconds=1)
 
     while True:
         try:
@@ -1531,6 +1698,8 @@ def main() -> int:
 
         if args.once:
             return 0
+        if args.prewarm_interval > 0:
+            trigger_git_prewarm_async(min_age_seconds=float(args.prewarm_interval))
         try:
             time.sleep(args.interval)
         except KeyboardInterrupt:
