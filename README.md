@@ -2,6 +2,11 @@
 
 ## 更新日志
 
+### v1.7.1 (2026-12-19)
+- **新增 `status --wait` 等待超时自动释放**：新增 `--wait-timeout`（默认 `600` 秒即 10 分钟，设为 `0` 关闭限时）与后台看门狗线程，自动释放长时间卡在 CI 排队的等待槽位，避免无意义消耗 Token（已保密直传的证明仍由平台 CI 在后台继续核验）。
+- **新增新题智能抢占机制**：当无空闲槽位且出现新的可执行题目时，自动终止等待时间最长的 `status --wait` 槽位并立即切出运行新题，同时精准清理 Windows 下残留的 `status --wait` 孤儿进程。
+- **双通道等待态检测与收据兜底核验**：结合流式日志标记 `[STATUS_WAIT_START | <ID>]` 与本地 `.git` 直传收据客观识别提交完成状态；超时或被抢占结束时自动对收据执行一次即时状态查询，并在监控台清晰播报 `WAIT_TIMEOUT` / `PREEMPTED` 或最终裁决状态。
+
 ### v1.7 (2026-12-19)
 - **新增极速单次校验工具 `fast_check.py`**：一步完成官方 `lean_guard` 静态守卫 + 直调 `.elan` 下 `lean.exe --stdin` 内核类型检查 + `#print axioms` 公理审计；直接组装 `LEAN_PATH` 跳过 `lake env` 冷启动开销且不生成无用 `.olean`，将单题校验压缩至约 3~12 秒（若 `import` 了缺失 `.olean` 的本地 `Conjectures.*` 前置模块，自动按需补跑对应模块的 `lake build`）。
 - **新增后台轻量 Git 预热**：新增 `--prewarm-interval`（默认 `180` 秒），后台守护线程定期执行 `git fetch --no-tags origin main` 保持主仓库 `origin/main` 新鲜；并行 `worktree` 与 Agent 提示词直接复用预热状态，告别耗时全量 `git fetch origin`。
@@ -59,9 +64,10 @@
 - **多级智能过滤与排序（ID 粗筛 + 实时元数据早筛 + `prepare` 并发预筛）**：
   - **ID 粗筛**：默认过滤历史拆题（`-cut-`）及含 `conjecture`、`-open`、`frontier`、`-research-` 的题号。
   - **实时元数据与 `prepare` 并发预筛**：自动检查实时积分上限（默认 `450`）、`readiness`、前置依赖与题目元数据，默认跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未证完/未就绪、超大算力区间验证、题面含开放猜想、研究级前沿难题（放行条件归约类）、依赖 `Hypothesis N` / `Hecke & Zeta Ratios` / `Bombieri-Lang` / `Vojta` 的题目、无前置拆解的前沿预印本主定理、明确超出 Mathlib 范围的理论题、深层指数和/`l-adic` 平展上同调定理，以及无条件 Chowla / 特征和指数消去定理；通过后按低分、低并发、短题面优先排序。
-- **安全可控的 `agy` 联动（支持多槽位并行、实时日志与战报播报）**：
-  - 默认单任务运行；显式开启 `--parallel` 后通过**多槽位锁 + 独立 `git worktree` + Mathlib 目录联接共享**安全并行攻关，所有任务均带 25 分钟超时保护，退出监控时自动级联清理全部进程树。
-  - 基于 `--output-format stream-json` 实时解析步骤、耗时与正文并即时落盘；任务结束后自动结合日志与平台 `status --json` 在监控台输出最终裁决与单行摘要。
+- **安全可控的 `agy` 联动（支持多槽位并行、等待态抢占、实时日志与战报播报）**：
+  - 默认单任务运行；显式开启 `--parallel` 后通过**多槽位锁 + 独立 `git worktree` + Mathlib 目录联接共享**安全并行攻关，所有任务均带 25 分钟超时保护，退出监控时自动级联清理全部进程树与残留子进程。
+  - 提交后进入 `status --wait` 时支持 **10 分钟自动超时释放（`--wait-timeout`）与新题到来智能抢占**，防止 CI 拥堵长期占槽耗额度，且不影响已提交证明在后台继续核验。
+  - 基于 `--output-format stream-json` 实时解析步骤、耗时与正文并即时落盘；任务结束后自动结合日志、本地收据与平台 `status --json` 在监控台输出最终裁决与单行摘要。
   - 未安装 `agy`、开启纯提醒模式或并发槽位已满时，自动响提示音、复制指令到剪贴板并弹出非阻塞提示框。
 - **内置保密约束**：严禁在核验 `ACCEPTED` 前执行 `git push` 或创建 PR。
 
@@ -73,8 +79,8 @@
 # 默认模式：每 60 秒并发扫描全部 11 个研究台，单任务自动攻关
 python watch_tasks.py
 
-# 开启并行攻关模式（默认最多 2 个独立 worktree 并行，可按需调整上限）
-python watch_tasks.py --parallel --max-parallel 3
+# 开启并行攻关模式（默认最多 2 个独立 worktree 并行，可按需调整上限与等待超时）
+python watch_tasks.py --parallel --max-parallel 3 --wait-timeout 600
 
 # 单独对某个 Lean 4 证明文件执行极速单次校验
 python fast_check.py D:\lean-project\goldbach-work\lean\Conjectures\...\YourProof.lean
@@ -98,6 +104,7 @@ python watch_tasks.py --problems goldbach,erdos --notify-only
 | `--parallel` | `False` | 显式开启多 `agy` 并行攻关模式（自动创建独立 `git worktree`） |
 | `--max-parallel` | `2` | 开启 `--parallel` 时最多同时运行的 `agy` 数量（建议 `2~4`） |
 | `--prewarm-interval` | `180` | 后台轻量 `git fetch --no-tags origin main` 预热间隔（秒，`0` 为关闭） |
+| `--wait-timeout` | `600` | 提交后 `status --wait` 最多维持时间（秒，`0` 为仅保留新题抢占） |
 | `--no-prefilter` | `False` | 禁用新增题的 `prepare` 自动预筛（恢复全量通知） |
 | `--allow-research` | `False` | 预筛时放行标注为研究级/前沿难题的题目（及超过 `--max-points` 的高分题） |
 | `--allow-target` | `False` | 预筛时放行 `role=target` 的终极总目标 |
