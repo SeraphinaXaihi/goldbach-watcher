@@ -1276,9 +1276,10 @@ def build_attack_prompt(
         else ""
     )
     parallel_report_note = (
-        f"（并行模式注意：若 report 返回 409 already_reporting，说明同研究台另一并行 agy 正持有展示租约，"
-        f"严禁使用 --replace 顶掉其租约；请直接跳过 report 与续约，照常在当前独立 worktree 目录 {work_dir} "
-        f"完成证明编写、本地编译、git commit 与 submit 保密直传！不同研究台则可各自正常 report 与续约。）"
+        f"（并行模式注意：CLI v2.11+ 的 report 默认遇 409 会自动顶掉旧租约，因此并行时请务必带 `--no-replace` 执行 report；"
+        f"若返回 409 already_reporting，说明同研究台另一并行 agy 正持有展示租约，请勿顶掉，直接跳过 report 与续约，"
+        f"照常在当前独立 worktree 目录 {work_dir} 完成证明编写、本地编译、git commit 与 submit 保密直传！"
+        f"不同研究台则可各自正常 report 与续约。）"
         if parallel_mode
         else ""
     )

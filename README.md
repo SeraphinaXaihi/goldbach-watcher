@@ -2,6 +2,8 @@
 
 ## 更新日志
 
+### v1.8.1 (2026-12-20)
+- **适配官方 CLI v2.11+ 的 `report` 租约行为**：针对新版 CLI 遇 `409` 默认自动顶掉旧租约的变更，更新并行模式攻关提示词，明确要求并行槽位执行 `report` 时务必带上 `--no-replace`；若返回 `409 already_reporting` 则直接跳过报备与续约，照常在各自独立 `worktree` 完成证明编写、校验与 `submit` 保密直传，避免同研究台并行任务互相顶掉展示租约。
 ### v1.8 (2026-12-19)
 - **新增命令行模型与思考强度灵活切换**：新增 `--agy-model`（别名 `--model`，默认 `neon`）、`--agy-effort`（别名 `--effort`，默认 `high`）及 `--submit-model` 参数；内置模型家族映射与安全回退机制，支持 `neon` / `helium` / `carbon` / `hydrogen` / `opus` / `sonnet` / `orchestrator-neon` / `orchestrator` 及完整模型 ID，并自动同步平台 `submit --model` 归因字段与流式 `[INIT]` 日志记录。
 - **新增三档难度精确直通与梯度优先排序**：在 `catalogue` 预筛中新增最高优先级直通规则——题面（`plain_statement`）精确包含 `难度：简单`、`难度：中等` 或 `难度：困难` 时直接放行；通过预筛的候选按“简单 → 中等 → 困难 → 普通”梯度排队，并在日志与攻关提示词中透传具体难度标签，防止误跳过。
