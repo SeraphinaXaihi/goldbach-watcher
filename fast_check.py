@@ -22,6 +22,17 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 CLI_ROOT = SCRIPT_DIR / "goldbach-proofs-cli"
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+WARMUP_LEAN_SOURCE = (
+    "import Mathlib.Basic.Real.Basic\n"
+    "import Mathlib.Analysis.SpecialFunctions.Log.Basic\n"
+    "import Mathlib.Data.Finset.Card\n"
+    "import Mathlib.Data.Finset.Powerset\n"
+    "import Mathlib.Algebra.BigOperators.Group.Finset.Basic\n"
+    "import Mathlib.Algebra.Order.BigOperators.Group.Finset\n"
+    "import Mathlib.Tactic.Linarith\n"
+    "import Mathlib.Tactic.Ring\n"
+    "example : (1 : ℝ) + 1 = 2 := by ring\n"
+)
 
 
 def find_repo_root(lean_file: Path) -> Path:
@@ -156,9 +167,49 @@ def parse_axioms_from_output(output: str, theorem_name: str) -> tuple[bool, list
     return False, None
 
 
+def run_warmup(repo_root: Path) -> int:
+    """加载高频 Mathlib 核心 .olean 进入 OS 页面缓存，消除长时间挂机后的 Lean 冷启动卡顿。"""
+    lean_dir = repo_root / "lean"
+    if not (lean_dir / "lean-toolchain").is_file():
+        print(f"[fast_check] 错误：未在 {repo_root} 找到 lean/lean-toolchain。", file=sys.stderr)
+        return 1
+    t0 = time.monotonic()
+    lean_exe = resolve_lean_executable(lean_dir)
+    env = os.environ.copy()
+    env["LEAN_PATH"] = build_lean_path(lean_dir)
+    proc = subprocess.run(
+        [lean_exe, "--stdin"],
+        input=WARMUP_LEAN_SOURCE,
+        cwd=str(lean_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    cost = time.monotonic() - t0
+    if proc.returncode != 0:
+        err = ((proc.stderr or proc.stdout).strip().splitlines() or ["unknown error"])[0]
+        print(f"[fast_check] 预热失败 (exit={proc.returncode}, {cost:.2f}s): {err}", file=sys.stderr)
+        return proc.returncode
+    print(f"FAST_CHECK_WARMUP_OK | lean={cost:.2f}s")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="极速 Lean 4 单次静态守卫 + 内核类型检查 + 公理审计")
-    parser.add_argument("lean_file", help="待校验的 .lean 证明文件路径")
+    parser.add_argument("lean_file", nargs="?", default=None, help="待校验的 .lean 证明文件路径")
+    parser.add_argument(
+        "--warmup",
+        action="store_true",
+        help="预热 lean.exe 与高频 Mathlib .olean 至系统页缓存（不检查具体证明文件）",
+    )
+    parser.add_argument(
+        "--repo",
+        default=None,
+        help="配合 --warmup 指定仓库根目录（默认同级 goldbach-work）",
+    )
     parser.add_argument(
         "--theorem",
         default=None,
@@ -170,6 +221,13 @@ def main() -> int:
         help="跳过官方 lean_guard 静态守卫（仅做内核类型检查与公理审计）",
     )
     args = parser.parse_args()
+
+    if args.warmup:
+        repo_root = Path(args.repo).resolve() if args.repo else (SCRIPT_DIR / "goldbach-work")
+        return run_warmup(repo_root)
+
+    if not args.lean_file:
+        parser.error("请提供待校验的 lean_file 路径，或使用 --warmup 执行缓存预热。")
 
     t0 = time.monotonic()
     lean_file = Path(args.lean_file).resolve()

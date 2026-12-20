@@ -1,9 +1,121 @@
 ﻿# Goldbach Proofs 多研究台自动监控与攻关脚本 (`watch_tasks.py` + `fast_check.py`)
 
+一个零外部依赖的轻量级 Python 监控与极速校验工具集（Python 3.10+，单文件独立运行），用于并发轮询 [Goldbach Proofs](https://www.goldbach.tech) 平台的多个研究台，第一时间捕获新发布的基础支撑引理，经过多级智能预筛后无缝联动 **Antigravity CLI (`agy`)** 与 `fast_check.py` 完成 Lean 4 形式化证明、秒级校验与保密直传。
+
+## 环境前提与兼容性
+
+- **Python 3.10+**：全程仅使用标准库，无需 `pip install` 任何第三方包。
+- **官方工具与仓库已就绪**：已按 Goldbach Proofs 官方指引下载 `goldbach-proofs-cli` 并完成账号登录，且已克隆 `goldbach-work` 仓库并拉取/预编译好 Mathlib 缓存（`goldbach-work/lean/.lake/packages`）。
+- **Lean 4 / `.elan` 环境**：用于 `fast_check.py` 直调 `lean` 进行秒级类型检查与 `#print axioms` 公理审计。
+- **Antigravity CLI (`agy`)（可选）**：
+  - 已安装 `agy`：自动启动 Agent 完成攻关、校验、保密直传及单题消耗/剩余额度播报。
+  - 未安装 `agy`（或开启 `--notify-only`）：自动降级为“提示音 + 复制抢题指令到剪贴板 + 弹窗提醒”，开箱可用。
+- **系统支持**：原生针对 **Windows** 深度优化（Win32 剪贴板、弹窗、提示音、NTFS 大小写冲突屏蔽与目录联接）；核心监控逻辑与 `fast_check.py` 兼容 macOS / Linux，但攻关提示词中的单命令串联校验示例默认使用 PowerShell 语法。
+
+## 目录结构要求
+
+脚本内部**不包含任何硬编码个人路径**，全部基于自身所在目录相对定位。下载 `watch_tasks.py` 与 `fast_check.py` 后，只需将它们与官方 CLI、工作仓库放在**同一个父目录下**即可直接运行：
+
+```text
+<任意工作根目录>/
+├── watch_tasks.py              # 本项目：多研究台监控与调度主脚本
+├── fast_check.py               # 本项目：极速单次静态守卫 + Lean 内核校验工具
+├── goldbach-proofs-cli/        # 官方 CLI 目录（需包含 goldbach_cli.py）
+│   └── goldbach_cli.py
+├── goldbach-work/              # 官方证明仓库（需已初始化 lean/.lake/packages）
+│   └── lean/
+├── goldbach-worktrees/         # [自动生成] --parallel 模式的独立槽位工作区
+├── watch_tasks_logs/           # [自动生成] agy 实时流式攻关日志
+├── .watch_tasks_seen.json      # [自动生成] 各研究台已见题号基线
+└── .watch_tasks_agy.lock       # [自动生成] 多槽位并发锁文件
+```
+
+## 核心特性
+
+- **零外部依赖、单文件精简设计**：仅使用 Python 标准库，结构紧凑易维护。
+- **多研究台并发轮询**：默认每 60 秒通过线程池并发扫描全部 11 个有效研究台（`goldbach`、`erdos`、`odd-perfect`、`quadratic-primes`、`legendre`、`twin-primes`、`planar-jacobian`、`no-three-in-line`、`log-rank`、`joshi-abc`、`tfc`），并按研究台独立维护已见题号基线。
+- **全链路极速冷启动与双预热**：
+  - 配套 `fast_check.py` 直调 `lean.exe --stdin`，单次进程完成静态守卫、内核类型检查与公理审计（约 3~12 秒），支持 `--warmup` 空闲期页缓存预热（覆盖实数、对数、`Finset`、大求和与常用策略模块）。
+  - 后台定时轻量预热 `origin/main` 与空闲并行 `worktree` 热槽位，启动前自动切好 `proof/<ID>` 分支并将 `prepare` 冻结模板直接内联进提示词，消除重复冷启动耗时。
+  - 内置长证明防超时拆分铁律（要求 80 行以上证明拆为独立顶层 `private lemma` 隔离重上下文，避免打满 `maxHeartbeats`），并自动屏蔽 Windows NTFS 大小写冲突路径，防止 `submit` 误报脏工作区。
+- **双监控模式**：
+  - `catalogue`（默认，官方推荐）：调用 `catalogue-status`，复用本地清单缓存，完整捕获所有新发布的低分基础题，并在发现新题时补拉实时元数据与积分。
+  - `tasks`：调用 `tasks --compact`，按积分上限、并发度与题面长度优先排序筛选。
+- **多级智能预筛、排队熔断与梯度排序**：
+  - **双层 `pending_verifications > 0` 熔断**：默认在预筛层与 `report` 响应期双层拦截已有他人排队核验的题目（可通过 `--allow-pending` 关闭），减少无效撞车 `SUPERSEDED`。
+  - **三档难度直通**：题面精确包含 `难度：简单`、`难度：中等` 或 `难度：困难` 时直接放行，并按“简单 → 中等 → 困难 → 普通”梯度优先攻关。
+  - **常规多级过滤**：自动跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未就绪/未证完、超过实时积分上限（默认 `450`）、超大算力区间验证、开放猜想、研究级前沿难题（放行条件归约类）及深层上同调/预印本主定理。
+- **安全可控的 `agy` 联动、新题优先调度与额度播报**：
+  - 支持 `--model` / `--effort` / `--submit-model` 自由切换模型与思考强度（默认 `neon` + `high`，支持 `helium`、`carbon`、`opus`、`sonnet`、`orchestrator-neon` 等），自动匹配平台归因 ID。
+  - 显式开启 `--parallel` 后通过多槽位锁、独立 `git worktree` 与 Mathlib 目录联接共享安全并行攻关；超出槽位上限的溢出候选进入内存接力队列自动补位，同时严格保证新题抢占与分发优先级高于旧队列补位。
+  - 提交后进入 `status --wait` 时支持 **10 分钟自动超时释放（`--wait-timeout`）与新题到来智能抢占**，不影响已提交证明在后台继续核验；退出监控时级联清理全部进程树与残留子进程。
+  - 基于 `--output-format stream-json` 实时落盘日志与单题 Token 用量；任务结束后零阻塞释放槽位，并异步汇总最终裁决、单题消耗及账号 5h/周剩余额度；严禁在核验 `ACCEPTED` 前执行 `git push` 或创建 PR。
+
+## 快速开始
+
+按上述目录结构摆放好文件后，在工作根目录下运行：
+
+```powershell
+# 默认模式：每 60 秒并发扫描全部 11 个研究台，使用 neon (high) 单任务自动攻关
+python watch_tasks.py
+
+# 开启并行攻关模式（默认最多 2 个热槽位独立 worktree 并行，支持溢出接力与等待超时释放）
+python watch_tasks.py --parallel --max-parallel 2 --wait-timeout 600
+
+# 指定其他模型与思考强度（例如 orchestrator-neon 或 helium xhigh）
+python watch_tasks.py --model orchestrator-neon --parallel
+python watch_tasks.py --model helium --effort xhigh
+
+# 单独对某个 Lean 4 证明文件执行极速单次校验，或手动预热页缓存
+python fast_check.py .\goldbach-work\lean\Conjectures\...\YourProof.lean
+python fast_check.py --warmup
+
+# 仅初始化基线（跑一轮后退出）
+python watch_tasks.py --once
+
+# 仅监控指定研究台（纯提醒模式，不自动调用 agy）
+python watch_tasks.py --problems goldbach,erdos --notify-only
+```
+
+## 常用命令行参数
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--problems` | 全部 11 个研究台 | 逗号分隔的研究台列表 |
+| `--mode` | `catalogue` | 监控模式：`catalogue`（缓存清单增量）或 `tasks`（实时任务列表） |
+| `--interval` | `60` | 轮询间隔（秒），最低强制为 `60` |
+| `--max-points` | `450` | 筛选候选的实时积分上限（`catalogue` / `tasks` 均生效） |
+| `--workers` | `6` | 并发拉取研究台及执行预筛的线程数 |
+| `--parallel` | `False` | 显式开启多 `agy` 并行攻关模式（自动创建独立 `git worktree`） |
+| `--max-parallel` | `2` | 开启 `--parallel` 时最多同时运行的 `agy` 数量（建议 `2~4`） |
+| `--prewarm-interval` | `180` | 后台轻量 `git fetch --no-tags origin main` 与热槽位预热间隔（秒，`0` 为关闭） |
+| `--lean-warmup-interval` | `300` | 空闲时后台预热 `lean` 与高频 Mathlib `.olean` 页缓存间隔（秒，`0` 为关闭） |
+| `--wait-timeout` | `600` | 提交后 `status --wait` 最多维持时间（秒，`0` 为仅保留新题抢占） |
+| `--agy-model` / `--model` | `neon` | 调用 `agy` 使用的模型（支持 `neon`/`helium`/`carbon`/`hydrogen`/`opus`/`sonnet`/`orchestrator-neon`/`orchestrator` 或完整 ID） |
+| `--agy-effort` / `--effort` | `high` | 调用 `agy` 的思考强度（`none`/`low`/`medium`/`high`/`xhigh`/`max`） |
+| `--submit-model` | 自动匹配 | 可选：覆盖提交给平台的 `--model` 归因 ID |
+| `--allow-pending` | `False` | 允许攻关已有 `pending_verifications > 0` 的题目（默认开启预筛 + `report` 双层熔断） |
+| `--no-prefilter` | `False` | 禁用新增题的 `prepare` 自动预筛（恢复全量通知） |
+| `--allow-research` | `False` | 预筛时放行标注为研究级/前沿难题的题目（及超过 `--max-points` 的高分题） |
+| `--allow-target` | `False` | 预筛时放行 `role=target` 的终极总目标 |
+| `--include-conjectures` | `False` | 不过滤 ID 中含 `conjecture` / `open` / `frontier` 的题目 |
+| `--notify-only` | `False` | 即使检测到 `agy`，也仅复制剪贴板并弹窗提醒 |
+| `--no-popup` | `False` | 禁用 Windows 弹窗（仅保留提示音、日志与剪贴板） |
+| `--once` | `False` | 仅执行一轮检测后退出 |
+
+---
+
 ## 更新日志
+
+### v1.9 (2026-12-21)
+- **新增单题 Token 消耗与账号剩余额度播报**：流式解析自动采集单题 `usage`（含输入/输出/思考/缓存及中途终止时的步骤累加），并在槽位零延迟释放后通过后台线程调用 `agy usage --json` 异步查询对应模型组（Gemini / Claude&GPT）的 5h 与周剩余百分比，直接拼接显示在结束汇总行中。
+- **双层 `pending_verifications > 0` 熔断**：在预筛最顶端与执行期 `report` 响应后双层拦截已有排队核验的题目，默认开启（可传 `--allow-pending` 关闭），避免重复撞车 `SUPERSEDED`。
+- **全链路冷启动提速与防超时优化**：预筛阶段缓存 `prepare` 冻结模板与依赖并直接内联进提示词，启动前预切 `proof/<ID>` 分支并引导单条命令串联 `fast_check.py`、`git commit` 与 `submit`；新增热槽位 `worktree` 预建、`fast_check.py --warmup`（含 `Mathlib.Analysis.SpecialFunctions.Log.Basic` 预热）及 `--lean-warmup-interval` 空闲页缓存预热；攻关提示词新增 80 行以上证明拆为顶层 `private lemma` 的防超时拆分铁律。
+- **溢出候选接力队列与新题优先并发保护**：并行满槽时的溢出题目入内存接力队列（15 分钟 TTL），槽位空出后自动复核补位；修复抢占释放与后台补位之间的竞态，通过释放原因透传、`expected_task_id` 校验与分发互斥锁严格保证新题优先。
 
 ### v1.8.1 (2026-12-20)
 - **适配官方 CLI v2.11+ 的 `report` 租约行为**：针对新版 CLI 遇 `409` 默认自动顶掉旧租约的变更，更新并行模式攻关提示词，明确要求并行槽位执行 `report` 时务必带上 `--no-replace`；若返回 `409 already_reporting` 则直接跳过报备与续约，照常在各自独立 `worktree` 完成证明编写、校验与 `submit` 保密直传，避免同研究台并行任务互相顶掉展示租约。
+
 ### v1.8 (2026-12-19)
 - **新增命令行模型与思考强度灵活切换**：新增 `--agy-model`（别名 `--model`，默认 `neon`）、`--agy-effort`（别名 `--effort`，默认 `high`）及 `--submit-model` 参数；内置模型家族映射与安全回退机制，支持 `neon` / `helium` / `carbon` / `hydrogen` / `opus` / `sonnet` / `orchestrator-neon` / `orchestrator` 及完整模型 ID，并自动同步平台 `submit --model` 归因字段与流式 `[INIT]` 日志记录。
 - **新增三档难度精确直通与梯度优先排序**：在 `catalogue` 预筛中新增最高优先级直通规则——题面（`plain_statement`）精确包含 `难度：简单`、`难度：中等` 或 `难度：困难` 时直接放行；通过预筛的候选按“简单 → 中等 → 困难 → 普通”梯度排队，并在日志与攻关提示词中透传具体难度标签，防止误跳过。
@@ -51,79 +163,3 @@
 ### v1.1 (2026-12-13)
 - **新增 `prepare` 并发自动预筛**：唤醒通知或 `agy` 前自动拉取题目元数据，默认跳过已关闭（`409 task_closed`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、题面含开放猜想、研究级前沿难题（保留条件归约类）及依赖 `Bombieri-Lang` 的题目。
 - **新增预筛控制参数**：支持 `--no-prefilter`、`--allow-research`、`--allow-target`。
-
----
-
-## 项目简介
-
-一个零外部依赖的轻量级 Python 监控与极速校验工具集（Windows / Python 3.10+，单文件独立运行），用于并发轮询 [Goldbach Proofs](https://www.goldbach.tech) 平台的多个研究台，第一时间捕获新发布的基础支撑引理，并在经过两层自动预筛后无缝联动 **Antigravity CLI (`agy`)** 与 `fast_check.py` 完成 Lean 4 形式化证明、秒级校验与保密直传。
-
-## 核心特性
-
-- **零外部依赖、单文件精简设计**：仅使用 Python 标准库（Win32 剪贴板、弹窗与提示音均通过 `ctypes` / `winsound` 原生实现），结构紧凑易维护。
-- **多研究台并发轮询**：默认每 60 秒通过线程池并发扫描全部 11 个有效研究台（`goldbach`、`erdos`、`odd-perfect`、`quadratic-primes`、`legendre`、`twin-primes`、`planar-jacobian`、`no-three-in-line`、`log-rank`、`joshi-abc`、`tfc`），并按研究台独立维护已见题号基线（`.watch_tasks_seen.json`）。
-- **极速编译校验与 Git 预热**：
-  - 配套 `fast_check.py` 直调 `lean.exe --stdin`，单次进程完成静态守卫、内核类型检查与公理审计（约 3~12 秒），按需补编缺失的本地前置模块。
-  - 后台定时轻量预热 `origin/main` 并自动屏蔽 Windows NTFS 大小写冲突路径，大幅缩短从抢题到 `submit` 的总耗时。
-- **双监控模式**：
-  - `catalogue`（默认，官方推荐）：调用 `catalogue-status`，复用本地清单缓存，完整捕获所有新发布的低分基础题，并在发现新题时补拉实时元数据与积分。
-  - `tasks`：调用 `tasks --compact`，按积分上限、并发度与题面长度优先排序筛选。
-- **两层智能预筛与梯度排序（三档难度直通 + 规则表过滤）**：
-  - **最高优先级难度直通**：题面精确包含 `难度：简单`、`难度：中等` 或 `难度：困难` 时直接放行，并按“简单 → 中等 → 困难 → 普通”梯度优先攻关。
-  - **常规多级过滤**：结合 ID 粗筛、实时元数据与 `prepare` 并发预筛，自动跳过已关闭（`409`）、超难题（`hard_flag`）、开放挑战题（`challenge_only`）、终极总目标（`role=target`）、前置依赖未就绪/未证完、超过实时积分上限（默认 `450`）、超大算力区间验证、题面含开放猜想、研究级前沿难题（放行条件归约类）、依赖 `Hypothesis N` / `Hecke & Zeta Ratios` / `Bombieri-Lang` / `Vojta` 的题目、前沿预印本主定理、明确超出 Mathlib 范围的理论题、深层指数和/`l-adic` 平展上同调定理，以及无条件 Chowla / 特征和指数消去定理；同档内按低分、低并发、短题面优先排序。
-- **安全可控的 `agy` 联动（灵活切模型、多槽位并行、等待态抢占与战报播报）**：
-  - 支持通过 `--model` / `--effort` / `--submit-model` 自由切换模型与思考强度（默认 `neon` + `high`，同时支持 `helium`、`carbon`、`opus`、`sonnet`、`orchestrator-neon` 等），自动匹配平台归因 ID。
-  - 默认单任务运行；显式开启 `--parallel` 后通过**多槽位锁 + 独立 `git worktree` + Mathlib 目录联接共享**安全并行攻关，所有任务均带 25 分钟超时保护，退出监控时自动级联清理全部进程树与残留子进程。
-  - 提交后进入 `status --wait` 时支持 **10 分钟自动超时释放（`--wait-timeout`）与新题到来智能抢占**，防止 CI 拥堵长期占槽耗额度，且不影响已提交证明在后台继续核验。
-  - 基于 `--output-format stream-json` 实时解析步骤、耗时与正文并即时落盘；任务结束后自动结合日志、本地收据与平台 `status --json` 在监控台输出最终裁决与单行摘要。
-  - 未安装 `agy`、开启纯提醒模式或并发槽位已满时，自动响提示音、复制指令到剪贴板并弹出非阻塞提示框。
-- **内置保密约束**：严禁在核验 `ACCEPTED` 前执行 `git push` 或创建 PR。
-
-## 快速开始
-
-确保 `watch_tasks.py`、`fast_check.py` 与 `goldbach-proofs-cli/`、`goldbach-work/` 位于同一父目录下，然后运行：
-
-```powershell
-# 默认模式：每 60 秒并发扫描全部 11 个研究台，使用 neon (high) 单任务自动攻关
-python watch_tasks.py
-
-# 开启并行攻关模式（默认最多 2 个独立 worktree 并行，可按需调整上限与等待超时）
-python watch_tasks.py --parallel --max-parallel 2 --wait-timeout 600
-
-# 指定其他模型与思考强度（例如 orchestrator-neon 或 helium xhigh）
-python watch_tasks.py --model orchestrator-neon --parallel
-python watch_tasks.py --model helium --effort xhigh
-
-# 单独对某个 Lean 4 证明文件执行极速单次校验
-python fast_check.py D:\lean-project\goldbach-work\lean\Conjectures\...\YourProof.lean
-
-# 仅初始化基线（跑一轮后退出）
-python watch_tasks.py --once
-
-# 仅监控指定研究台（纯提醒模式，不自动调用 agy）
-python watch_tasks.py --problems goldbach,erdos --notify-only
-```
-
-## 常用命令行参数
-
-| 参数 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `--problems` | 全部 11 个研究台 | 逗号分隔的研究台列表 |
-| `--mode` | `catalogue` | 监控模式：`catalogue`（缓存清单增量）或 `tasks`（实时任务列表） |
-| `--interval` | `60` | 轮询间隔（秒），最低强制为 `60` |
-| `--max-points` | `450` | 筛选候选的实时积分上限（`catalogue` / `tasks` 均生效） |
-| `--workers` | `6` | 并发拉取研究台及执行预筛的线程数 |
-| `--parallel` | `False` | 显式开启多 `agy` 并行攻关模式（自动创建独立 `git worktree`） |
-| `--max-parallel` | `2` | 开启 `--parallel` 时最多同时运行的 `agy` 数量（建议 `2~4`） |
-| `--prewarm-interval` | `180` | 后台轻量 `git fetch --no-tags origin main` 预热间隔（秒，`0` 为关闭） |
-| `--wait-timeout` | `600` | 提交后 `status --wait` 最多维持时间（秒，`0` 为仅保留新题抢占） |
-| `--agy-model` / `--model` | `neon` | 调用 `agy` 使用的模型（支持 `neon`/`helium`/`carbon`/`hydrogen`/`opus`/`sonnet`/`orchestrator-neon`/`orchestrator` 或完整 ID） |
-| `--agy-effort` / `--effort` | `high` | 调用 `agy` 的思考强度（`none`/`low`/`medium`/`high`/`xhigh`/`max`） |
-| `--submit-model` | 自动匹配 | 可选：覆盖提交给平台的 `--model` 归因 ID |
-| `--no-prefilter` | `False` | 禁用新增题的 `prepare` 自动预筛（恢复全量通知） |
-| `--allow-research` | `False` | 预筛时放行标注为研究级/前沿难题的题目（及超过 `--max-points` 的高分题） |
-| `--allow-target` | `False` | 预筛时放行 `role=target` 的终极总目标 |
-| `--include-conjectures` | `False` | 不过滤 ID 中含 `conjecture` / `open` / `frontier` 的题目 |
-| `--notify-only` | `False` | 即使检测到 `agy`，也仅复制剪贴板并弹窗提醒 |
-| `--no-popup` | `False` | 禁用 Windows 弹窗（仅保留提示音、日志与剪贴板） |
-| `--once` | `False` | 仅执行一轮检测后退出 |
